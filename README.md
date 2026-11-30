@@ -57,7 +57,22 @@ cd your-api-project
 
 # Verbose output
 ../postman-sync/postman-sync.sh -v
+
+# Ignore the saved collectionId and create a new collection
+../postman-sync/postman-sync.sh --recreate
 ```
+
+## Which collection gets synced
+
+The collection is tracked by its ID, not its name:
+
+- **First sync** (`postman.collectionId` is `null`): if the workspace has exactly one collection named
+  `collectionName`, that one is used; if it has none, the script creates an empty one. Either way its UID
+  is saved to `postman.collectionId` in `.postman-sync.json`. **Commit that file** so your team syncs the same collection.
+- **Later syncs** update exactly that collection, even if it was renamed in Postman.
+- The sync **stops with an error** if the saved collection was deleted, is in a different workspace than
+  `workspaceId`, or (on a first sync) several collections share the name. Use `--recreate` to start a new collection.
+- Only one sync per project runs at a time (lock file `.postman-sync.json.lock`, removed automatically; add it to `.gitignore`).
 
 ## First Time Setup
 

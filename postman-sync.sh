@@ -14,6 +14,7 @@
 #   -v, --verbose          Verbose output
 #   -q, --quiet            Quiet mode (errors only)
 #   -n, --dry-run          Show what would be done
+#   --recreate             Ignore postman.collectionId and create a new collection
 #   --init                 Create template config file
 #   --check-mcp            Verify MCP configuration
 #   -h, --help             Show help
@@ -24,9 +25,14 @@
 # First-run: If Postman MCP is not configured, the script will prompt
 # for your API key and auto-configure ~/.claude.json
 #
+# Collection identity: the collection is tracked by postman.collectionId
+# (its full UID, e.g. 12345678-1a2b3c4d-...). On the first sync the script
+# creates the collection itself and saves the UID into the config file;
+# every later sync updates exactly that collection, whatever its name.
+#
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 
 # Colors
 RED='\033[0;31m'
@@ -47,12 +53,20 @@ DRY_RUN=false
 SPEC_ONLY=false
 INIT_MODE=false
 CHECK_MCP=false
+RECREATE=false
 CLAUDE_CONFIG="$HOME/.claude.json"
+POSTMAN_API="https://api.getpostman.com"
 
 # Global state
 PROJECT_NAME=""
 WORKSPACE_ID=""
 COLLECTION_NAME=""
+COLLECTION_ID=""      # from config (may be empty)
+COLLECTION_UID=""     # the collection this run syncs into, once resolved
+POSTMAN_KEY=""
+API_STATUS=""
+API_BODY=""
+LOCK_DIR=""
 BASE_URL=""
 OPENAPI_ENDPOINT=""
 OPENAPI_SPEC=""
@@ -78,6 +92,7 @@ parse_args() {
             -n|--dry-run) DRY_RUN=true; shift ;;
             --init) INIT_MODE=true; shift ;;
             --check-mcp) CHECK_MCP=true; shift ;;
+            --recreate) RECREATE=true; shift ;;
             -h|--help) show_help; exit 0 ;;
             *) log_error "Unknown option: $1"; show_help; exit 1 ;;
         esac
@@ -86,7 +101,7 @@ parse_args() {
 
 show_help() {
     cat << 'EOF'
-postman-sync v2.0 - Automated Postman Collection Sync via OpenAPI
+postman-sync v2.1 - Automated Postman Collection Sync via OpenAPI
 
 Usage: postman-sync [options]
 
@@ -98,9 +113,15 @@ Options:
   -v, --verbose          Verbose output
   -q, --quiet            Quiet mode (errors only)
   -n, --dry-run          Show what would be done
+  --recreate             Ignore postman.collectionId and create a new collection
   --init                 Create template config file
   --check-mcp            Verify MCP configuration
   -h, --help             Show help
+
+Collection identity:
+  The first sync creates the collection and saves its UID to
+  postman.collectionId in the config. Commit that file: later syncs update
+  exactly that collection, even if it is renamed in Postman.
 
 Prerequisites:
   - Service must be running (to fetch OpenAPI spec)
@@ -294,7 +315,15 @@ read_config() {
     PROJECT_NAME=$(jq -r '.project.name // "Unknown"' "$CONFIG_FILE")
     WORKSPACE_ID=$(jq -r '.postman.workspaceId' "$CONFIG_FILE")
     COLLECTION_NAME=$(jq -r '.postman.collectionName' "$CONFIG_FILE")
+    COLLECTION_ID=$(jq -r '.postman.collectionId // empty' "$CONFIG_FILE")
     OPENAPI_ENDPOINT=$(jq -r '.openapi.endpoint // "/v3/api-docs"' "$CONFIG_FILE")
+
+    # collectionId must be the full UID: <owner id>-<collection uuid>
+    if [[ -n "$COLLECTION_ID" ]] && [[ ! "$COLLECTION_ID" =~ ^[0-9]+-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+        log_error "postman.collectionId is not a collection UID: $COLLECTION_ID"
+        log_info "Expected the full UID, e.g. 12345678-1a2b3c4d-1111-2222-3333-444455556666 (set it to null to create a new collection)"
+        exit 1
+    fi
 
     if [[ "$WORKSPACE_ID" == "YOUR-WORKSPACE-ID-HERE" ]] || [[ -z "$WORKSPACE_ID" ]]; then
         log_error "Workspace ID not configured"
@@ -320,6 +349,7 @@ read_config() {
 
     log_verbose "Project: $PROJECT_NAME"
     log_verbose "Workspace: $WORKSPACE_ID"
+    log_verbose "Collection ID: ${COLLECTION_ID:-<none yet>}"
     log_verbose "Base URL: $BASE_URL"
     log_verbose "OpenAPI endpoint: $OPENAPI_ENDPOINT"
 }
@@ -385,6 +415,160 @@ fetch_openapi_spec() {
     log_verbose "OpenAPI spec saved to: /tmp/postman-sync-openapi.json"
 }
 
+# Postman API key for the script's own calls: $POSTMAN_API_KEY, else the MCP config
+load_api_key() {
+    POSTMAN_KEY="${POSTMAN_API_KEY:-}"
+    if [[ -z "$POSTMAN_KEY" ]] && [[ -f "$CLAUDE_CONFIG" ]]; then
+        POSTMAN_KEY=$(jq -r '.mcpServers.postman.env.POSTMAN_API_KEY // empty' "$CLAUDE_CONFIG")
+    fi
+    if [[ -z "$POSTMAN_KEY" ]]; then
+        log_error "No Postman API key found (set POSTMAN_API_KEY, or mcpServers.postman.env.POSTMAN_API_KEY in $CLAUDE_CONFIG)"
+        exit 1
+    fi
+}
+
+# Call the Postman API: postman_api <METHOD> <PATH> [JSON_BODY]
+# Sets API_STATUS (HTTP code, 000 on network error) and API_BODY.
+# The key is passed as a header file, so it never appears in the process list.
+postman_api() {
+    local method=$1 path=$2 data=${3:-}
+    local out
+    out=$(mktemp)
+    if [[ -n "$data" ]]; then
+        API_STATUS=$(printf '%s' "$data" | curl -sS -o "$out" -w '%{http_code}' --max-time 30 -X "$method" \
+            -H @<(printf 'X-Api-Key: %s\n' "$POSTMAN_KEY") -H 'Content-Type: application/json' \
+            --data-binary @- "${POSTMAN_API}${path}" 2>/dev/null) || API_STATUS="000"
+    else
+        API_STATUS=$(curl -sS -o "$out" -w '%{http_code}' --max-time 30 -X "$method" \
+            -H @<(printf 'X-Api-Key: %s\n' "$POSTMAN_KEY") \
+            "${POSTMAN_API}${path}" 2>/dev/null) || API_STATUS="000"
+    fi
+    API_BODY=$(cat "$out")
+    rm -f "$out"
+    log_verbose "Postman API $method $path -> HTTP $API_STATUS"
+}
+
+# Stop on Postman API errors that no step can recover from
+api_fail() {
+    local what=$1
+    case "$API_STATUS" in
+        401) log_error "$what: Postman rejected the API key (HTTP 401). Check POSTMAN_API_KEY / the key in $CLAUDE_CONFIG" ;;
+        000) log_error "$what: could not reach the Postman API" ;;
+        *)   log_error "$what: Postman API returned HTTP $API_STATUS" ;;
+    esac
+    exit 1
+}
+
+# One sync at a time per project (two first runs would otherwise both create a collection)
+acquire_lock() {
+    LOCK_DIR="${CONFIG_FILE}.lock"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        local pid
+        pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            log_error "Another postman-sync is already running for $CONFIG_FILE (pid $pid)"
+            exit 1
+        fi
+        log_warn "Removing stale lock $LOCK_DIR"
+        rm -rf "$LOCK_DIR"
+        mkdir "$LOCK_DIR"
+    fi
+    echo $$ > "$LOCK_DIR/pid"
+    trap 'rm -rf "$LOCK_DIR"' EXIT
+}
+
+# Write the collection UID into the config file (keeps the file's permissions)
+save_collection_id() {
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "[DRY-RUN] Would save postman.collectionId = $COLLECTION_UID to $CONFIG_FILE"
+        return
+    fi
+    local tmp
+    tmp=$(mktemp)
+    jq --arg id "$COLLECTION_UID" '.postman.collectionId = $id' "$CONFIG_FILE" > "$tmp"
+    cat "$tmp" > "$CONFIG_FILE"
+    rm -f "$tmp"
+    log_success "Saved postman.collectionId to $CONFIG_FILE (commit it so the whole team syncs this collection)"
+}
+
+# Decide which collection this run syncs into. Sets COLLECTION_UID.
+#   collectionId set   -> that collection; must exist and be in the configured workspace
+#   collectionId empty -> one existing collection with the configured name is adopted;
+#                         none -> the script creates an empty one; several -> error
+resolve_collection() {
+    log_step "Resolving Postman collection"
+    load_api_key
+
+    if [[ "$RECREATE" == "true" ]] && [[ -n "$COLLECTION_ID" ]]; then
+        log_warn "--recreate: not using collectionId $COLLECTION_ID from $CONFIG_FILE (that collection is left as it is)"
+        COLLECTION_ID=""
+    fi
+
+    if [[ -n "$COLLECTION_ID" ]]; then
+        postman_api GET "/collections/$COLLECTION_ID"
+        if [[ "$API_STATUS" == "404" ]]; then
+            log_error "Collection $COLLECTION_ID (postman.collectionId in $CONFIG_FILE) was not found: deleted, or not shared with this API key"
+            log_info "To create a new collection and save its ID, run again with --recreate"
+            exit 1
+        fi
+        [[ "$API_STATUS" == "200" ]] || api_fail "Reading collection $COLLECTION_ID"
+        local name
+        name=$(echo "$API_BODY" | jq -r '.collection.info.name')
+
+        postman_api GET "/workspaces?elementType=collection&elementId=$COLLECTION_ID"
+        [[ "$API_STATUS" == "200" ]] || api_fail "Looking up the workspace of collection $COLLECTION_ID"
+        local found_in
+        found_in=$(echo "$API_BODY" | jq -r '[.workspaces[]?.id] | join(" ")')
+        if [[ " $found_in " != *" $WORKSPACE_ID "* ]]; then
+            log_error "Collection $COLLECTION_ID (\"$name\") is not in workspace $WORKSPACE_ID (it is in: ${found_in:-no workspace you can see})"
+            log_info "Fix postman.workspaceId or postman.collectionId in $CONFIG_FILE"
+            exit 1
+        fi
+
+        COLLECTION_UID="$COLLECTION_ID"
+        log_success "Using collection \"$name\" ($COLLECTION_UID)"
+        if [[ "$name" != "$COLLECTION_NAME" ]]; then
+            log_info "Its name in Postman differs from collectionName \"$COLLECTION_NAME\"; the collection is matched by ID, so that's fine"
+        fi
+        return
+    fi
+
+    # No collection ID yet: first sync for this project (or a config from before collectionId was used)
+    postman_api GET "/collections?workspace=$WORKSPACE_ID"
+    [[ "$API_STATUS" == "200" ]] || api_fail "Listing collections in workspace $WORKSPACE_ID"
+    local matches count
+    matches=$(echo "$API_BODY" | jq -r --arg n "$COLLECTION_NAME" '[.collections[]? | select(.name == $n) | .uid] | join(" ")')
+    count=$(wc -w <<< "$matches")
+
+    if (( count > 1 )) && [[ "$RECREATE" != "true" ]]; then
+        log_error "$count collections in workspace $WORKSPACE_ID are named \"$COLLECTION_NAME\": $matches"
+        log_info "Set postman.collectionId in $CONFIG_FILE to the one to sync, or use --recreate for a new one"
+        exit 1
+    fi
+
+    if (( count == 1 )) && [[ "$RECREATE" != "true" ]]; then
+        COLLECTION_UID="$matches"
+        log_success "Found existing collection \"$COLLECTION_NAME\" ($COLLECTION_UID)"
+        save_collection_id
+        return
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "[DRY-RUN] Would create collection \"$COLLECTION_NAME\" in workspace $WORKSPACE_ID and save its ID"
+        COLLECTION_UID="<new collection>"
+        return
+    fi
+
+    local body
+    body=$(jq -n --arg n "$COLLECTION_NAME" \
+        '{collection: {info: {name: $n, schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"}, item: []}}')
+    postman_api POST "/collections?workspace=$WORKSPACE_ID" "$body"
+    [[ "$API_STATUS" == "200" ]] || api_fail "Creating collection \"$COLLECTION_NAME\""
+    COLLECTION_UID=$(echo "$API_BODY" | jq -r '.collection.uid')
+    log_success "Created empty collection \"$COLLECTION_NAME\" ($COLLECTION_UID)"
+    save_collection_id
+}
+
 # Generate Claude prompt
 generate_prompt() {
     local run_instruction=""
@@ -397,8 +581,15 @@ generate_prompt() {
     cat << EOF
 Using Postman MCP tools, process this OpenAPI specification:
 
+**Target collection (already exists, use only this one):**
+- Collection UID: $COLLECTION_UID (collection ID without the owner prefix: ${COLLECTION_UID#*-})
+- Workspace: $WORKSPACE_ID
+- Read it with getCollection using this UID and update it in place.
+- Do NOT create a new collection and do NOT look collections up by name.
+- It may be empty (first sync): then build its whole content inside it.
+
 **Task:**
-1. Create or update collection "$COLLECTION_NAME" in workspace "$WORKSPACE_ID"
+1. Update collection $COLLECTION_UID so it matches the OpenAPI spec below
 2. Set collection variable {{baseUrl}} = "$BASE_URL"
 3. Import all endpoints from the OpenAPI spec
 4. Generate request bodies from schemas
@@ -408,7 +599,7 @@ $run_instruction
 **OpenAPI Spec:**
 $(cat /tmp/postman-sync-openapi.json)
 
-Report the collection URL when done.
+When done, report what you changed in collection $COLLECTION_UID.
 EOF
 }
 
@@ -507,6 +698,12 @@ main() {
     local endpoint_count
     endpoint_count=$(echo "$OPENAPI_SPEC" | jq '[.paths | to_entries[] | .value | keys[]] | length')
 
+    # Decide which collection to sync into (needs the Postman API, so not in --spec-only)
+    if [[ "$SPEC_ONLY" != "true" ]]; then
+        [[ "$DRY_RUN" == "true" ]] || acquire_lock
+        resolve_collection
+    fi
+
     # Sync to Postman
     sync_to_postman "$endpoint_count"
 
@@ -514,7 +711,7 @@ main() {
     log_success "Done!"
 
     if [[ "$SPEC_ONLY" != "true" ]] && [[ "$DRY_RUN" != "true" ]]; then
-        log_info "Collection: https://web.postman.co/workspace/$WORKSPACE_ID"
+        log_info "Collection: https://go.postman.co/collection/$COLLECTION_UID"
     fi
 }
 

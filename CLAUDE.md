@@ -18,11 +18,13 @@ postman-sync.sh
 
 The script will pipe a prompt to Claude containing:
 1. The OpenAPI specification (JSON)
-2. Instructions to create/update a Postman collection
-3. Workspace ID and collection name from config
+2. Instructions to update one Postman collection
+3. The collection's UID and the workspace ID
 
-**Your job**: Use Postman MCP tools to:
-- Create or update the collection
+The script has already resolved (or created) the collection and saved its UID to
+`postman.collectionId`. **Your job**: Use Postman MCP tools to:
+- Update only the collection with the given UID (it may be empty on a first sync).
+  Never create another collection and never look collections up by name.
 - Import all endpoints from the spec
 - Generate request bodies from schemas
 - Add basic test scripts
@@ -49,7 +51,6 @@ The script auto-configures `~/.claude.json` with:
 
 | Tool | Purpose |
 |------|---------|
-| `createCollection` | Create new collection in workspace |
 | `getCollection` | Get existing collection |
 | `updateCollection` | Update collection content |
 | `createCollectionFolder` | Create folder for endpoint groups |
@@ -65,7 +66,8 @@ Each project has this config in its root:
   "project": { "name": "myca-user-api" },
   "postman": {
     "workspaceId": "uuid-here",
-    "collectionName": "My API"
+    "collectionName": "My API",
+    "collectionId": null
   },
   "openapi": { "endpoint": "/v3/api-docs" },
   "environments": {
