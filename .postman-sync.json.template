@@ -1,0 +1,28 @@
+{
+  "version": "1.0",
+  "project": {
+    "name": "your-project-name"
+  },
+  "postman": {
+    "workspaceId": "YOUR-WORKSPACE-ID-HERE",
+    "collectionName": "Your API Name",
+    "collectionId": null
+  },
+  "openapi": {
+    "endpoint": "/v3/api-docs"
+  },
+  "environments": {
+    "local": {
+      "baseUrl": "http://localhost:8080",
+      "healthEndpoint": "/actuator/health"
+    },
+    "staging": {
+      "baseUrl": "https://staging.example.com",
+      "healthEndpoint": "/actuator/health"
+    },
+    "production": {
+      "baseUrl": "https://api.example.com",
+      "blocked": true
+    }
+  }
+}
