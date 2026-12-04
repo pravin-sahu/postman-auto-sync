@@ -4,7 +4,8 @@
 #
 # The script does all fixed work itself through the Postman REST API (curl + jq).
 # Postman's Spec Hub builds the collection from the spec. Claude is only asked for
-# decisions about new or changed endpoints (later phase), never to build requests.
+# decisions about new or changed endpoints (names, order, descriptions, examples), in
+# headless calls with no tools, no MCP and no Postman key; it never builds requests.
 #
 # Usage: postman-sync.sh [options]      (see --help)
 #
@@ -12,7 +13,7 @@
 #
 set -euo pipefail
 
-VERSION="3.0.0-dev.3"      # rework phase 3: endpoint diff + Claude decisions
+VERSION="3.0.0"
 
 # ---------------------------------------------------------------------------
 # Exit codes
@@ -103,7 +104,17 @@ on_unexpected_error() {
     exit "$EXIT_FAIL"
 }
 
+kill_tree() {   # kill_tree <pid>: the process and everything it started (parallel Claude calls)
+    local c
+    if command -v pgrep >/dev/null 2>&1; then
+        for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+    fi
+    kill "$1" 2>/dev/null || true
+}
+
 cleanup() {
+    local j
+    for j in $(jobs -p 2>/dev/null); do kill_tree "$j"; done
     [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]] && rm -rf "$RUN_DIR"
     [[ -n "$LOCK_FALLBACK_DIR" && -d "$LOCK_FALLBACK_DIR" ]] && rm -rf "$LOCK_FALLBACK_DIR"
     return 0
@@ -138,13 +149,19 @@ Options:
 Environment variables:
   POSTMAN_API_KEY        Postman API key (required for a sync; never stored by postman-sync)
   POSTMAN_API_URL        Postman API base URL (default: https://api.getpostman.com)
+  NO_COLOR               Plain output without colours
+
+Claude (optional; --no-ai or no claude CLI = fixed fallback names and examples):
+  Settings in the config's "ai" object: model (default "sonnet"), maxBudgetUsd per call,
+  maxRunBudgetUsd per run, batchSize (operations per call, 1-15), parallel (1-4 calls at once).
 
 What a sync does:
   Uploads the spec to Postman's Spec Hub (first run: creates the spec and generates the
   collection, folders by tag), syncs the collection, sets Bearer {{bearerToken}}, a managed
   collection script (status/time tests, token saving) and the request map, creates or updates
-  "<collectionName> - <env>" environments, then checks one request per operation and in-sync.
-  IDs are saved in the config: commit it.
+  "<collectionName> - <env>" environments (baseUrl from the config, plus the base path of
+  the spec's server if it has one), then checks one request per operation and in-sync.
+  IDs are saved in the config: commit it. See README.md and GUIDE.md.
 
 Exit codes:
   0 success   1 unexpected error / step not available   2 bad arguments
@@ -286,10 +303,11 @@ validate_config() {
           | if $ai == null then empty
             elif ($ai | type) != "object" then "ai must be an object."
             else
-              (if ($ai.model // null) != null and ($ai.model | type) != "string" then "ai.model must be a model name such as \"sonnet\"." else empty end),
+              (if ($ai.model // null) != null and ((($ai.model | type) != "string") or ($ai.model | test("^[A-Za-z0-9][A-Za-z0-9._\\[\\]-]*$") | not)) then "ai.model must be a model name or alias such as \"sonnet\" or \"opus\" (default \"sonnet\")." else empty end),
               (if ($ai.maxBudgetUsd // null) != null and ((($ai.maxBudgetUsd | type) != "number") or $ai.maxBudgetUsd <= 0) then "ai.maxBudgetUsd must be a positive number (USD per Claude call)." else empty end),
               (if ($ai.maxRunBudgetUsd // null) != null and ((($ai.maxRunBudgetUsd | type) != "number") or $ai.maxRunBudgetUsd <= 0) then "ai.maxRunBudgetUsd must be a positive number (USD per run)." else empty end),
-              (if ($ai.batchSize // null) != null and ((($ai.batchSize | type) != "number") or $ai.batchSize < 1 or $ai.batchSize > 15 or ($ai.batchSize | floor) != $ai.batchSize) then "ai.batchSize must be a whole number from 1 to 15." else empty end)
+              (if ($ai.batchSize // null) != null and ((($ai.batchSize | type) != "number") or $ai.batchSize < 1 or $ai.batchSize > 15 or ($ai.batchSize | floor) != $ai.batchSize) then "ai.batchSize must be a whole number from 1 to 15." else empty end),
+              (if ($ai.parallel // null) != null and ((($ai.parallel | type) != "number") or $ai.parallel < 1 or $ai.parallel > 4 or ($ai.parallel | floor) != $ai.parallel) then "ai.parallel must be a whole number from 1 to 4 (Claude calls at the same time)." else empty end)
             end ),
         ( g(["openapi","endpoint"]) as $o
           | if $o == null then empty
@@ -759,8 +777,18 @@ def closure($S): {todo: refs, done: []}
           | if (.done | index($n)) then . else .done += [$n] | .todo += ($S[$n] // {} | refs) end)
   | .done | sort;
 def signature($doc; $p; $op): ($doc | schemas) as $S
-  | {op: $op, pathParams: ($doc.paths[$p].parameters // null),
+  | {op: ($op | del(.operationId)), pathParams: ($doc.paths[$p].parameters // null),
      schemas: ([$op, ($doc.paths[$p].parameters // [])] | closure($S) | map({key: ., value: $S[.]}) | from_entries)};
+# Base path of the server of the spec (OpenAPI 3: path of servers[0].url, server variables filled in with their
+# defaults; Swagger 2: basePath), "" when there is none. with_base adds it to a base URL unless it ends with it.
+def url_path: sub("^[A-Za-z][A-Za-z0-9+.-]*://[^/]*"; "") | sub("[?#].*$"; "") | sub("/+$"; "");
+def server_path: (if has("swagger") then (.basePath // "")
+                  else ((.servers // [])[0] // null) as $s
+                       | if $s == null then ""
+                         else reduce (($s.variables // {}) | to_entries[]) as $v (($s.url // "");
+                                gsub("\\{" + $v.key + "\\}"; ($v.value.default // "" | tostring))) end end)
+                 | url_path | if . == "" or startswith("/") then . else "/" + . end;
+def with_base($p): sub("/+$"; "") as $b | if $p == "" or ($b | url_path | endswith($p)) then $b else $b + $p end;
 def canon: walk(if type == "object" then to_entries | sort_by(.key) | from_entries else . end);
 # Deterministic example from a schema: valid against type, format, enum, minimum/maximum, multipleOf,
 # minLength/maxLength and, when one of a few candidates matches, pattern. Same output on every run.
@@ -879,6 +907,7 @@ def build_op($k; $m; $p; $d; $S; $T; $loginKey; $loginEx):
 '
 
 SPEC_CODE=""
+SERVER_PATH=""        # base path of the spec's server URL, e.g. /api (decision 5)
 BASELINE_FILE=""
 BASELINE_JSON=""      # baseline file for jq --slurpfile (contains null when there is none)
 
@@ -894,6 +923,10 @@ make_code_view() {
     removed=$(jq -n --slurpfile a "$SPEC_FILE" --slurpfile b "$SPEC_CODE" \
         '([$a[0] | .. | objects | select(has("in") and has("name"))] | length) - ([$b[0] | .. | objects | select(has("in") and has("name"))] | length)')
     [[ "$removed" -gt 0 ]] && log_info "Removed $removed Spring Security Authentication/Principal parameter(s) from the copy for Postman"
+    SERVER_PATH=$(jq -r "$JQ_LIB"'server_path' "$SPEC_CODE")
+    if [[ -n "$SERVER_PATH" ]]; then
+        log_info "The spec's server has the base path $SERVER_PATH: it is added to each environment's baseUrl that does not end with it"
+    fi
     return 0
 }
 
@@ -1114,7 +1147,7 @@ build_copy() {
     # servers: springdoc writes the URL the spec was fetched from, so -e local and -e staging would flip the
     # collection baseUrl. Generated servers are replaced by the first non-blocked environment of the config.
     local server
-    server=$(jq -r '[.environments | to_entries[] | select(.value.blocked != true) | .value.baseUrl][0] | sub("/$"; "")' "$CONFIG_FILE")
+    server=$(jq -r --arg p "$SERVER_PATH" "$JQ_LIB"'[.environments | to_entries[] | select(.value.blocked != true) | .value.baseUrl][0] | with_base($p)' "$CONFIG_FILE")
     jq --slurpfile base "$BASELINE_JSON" --slurpfile dec "$RUN_DIR/decisions.json" --slurpfile st "$RUN_DIR/status.json" \
        --arg server "$server" --argjson removeOrphans "$REMOVE_ORPHANS" "$JQ_LIB"'
       $base[0] as $B | $dec[0] as $D | $st[0].status as $ST
@@ -1129,7 +1162,8 @@ build_copy() {
           if (.key | is_method) then
             .key as $m | ("\($m | ascii_upcase) \($p)") as $k
             | if $ST[$k] == "unchanged" and $B != null and (($B.paths[$p][$m] // null) != null)
-              then .value = $B.paths[$p][$m]
+              then .value as $cop
+                   | .value = ($B.paths[$p][$m] | if ($cop | has("operationId")) then .operationId = $cop.operationId else del(.operationId) end)
               else .value |= build_op($k; $m; $p; ($D.ops[$k] // {}); $S; $T; $loginKey; $loginEx) end
           else . end))
       # folder order and request order: tags array and paths in the decided order
@@ -1164,7 +1198,8 @@ build_copy() {
 # ---------------------------------------------------------------------------
 # Claude: decisions only (no tools, no MCP servers, no settings, no Postman key)
 # ---------------------------------------------------------------------------
-AI_MODEL=""; AI_CALL_BUDGET="1.00"; AI_RUN_BUDGET="5.00"; AI_BATCH=15; AI_TIMEOUT=300
+AI_MODEL="sonnet"; AI_CALL_BUDGET="1.00"; AI_RUN_BUDGET="5.00"; AI_BATCH=15; AI_PARALLEL=4; AI_TIMEOUT=300
+AI_RATE_WAIT=${POSTMAN_SYNC_AI_RATE_WAIT:-30}          # seconds to wait after a rate-limit answer (doubles once)
 
 read -r -d '' AI_SYSTEM_STRUCTURE <<'TXT' || true
 You organise the folders of a Postman collection that a tool generates from an OpenAPI spec. You only answer with JSON that matches the schema you are given.
@@ -1199,45 +1234,64 @@ AI_SCHEMA_STRUCTURE='{"type":"object","additionalProperties":false,"required":["
 AI_SCHEMA_OPERATIONS='{"type":"object","additionalProperties":false,"required":["auth","operations","warnings"],"properties":{"auth":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["loginOperation","registerOperation","tokenPath"],"properties":{"loginOperation":{"type":["string","null"]},"registerOperation":{"type":["string","null"]},"tokenPath":{"type":["string","null"]}}}]},"operations":{"type":"object","additionalProperties":{"type":"object","additionalProperties":false,"properties":{"summary":{"type":"string"},"description":{"type":"string"},"exampleBody":{},"pathParamVars":{"type":"object","additionalProperties":{"type":"string"}},"captures":{"type":"object","additionalProperties":{"type":"string"}}}}},"warnings":{"type":"array","items":{"type":"string"}}}}'
 
 ai_settings() {
-    AI_MODEL=$(jq -r '.ai.model // empty' "$CONFIG_FILE")
+    AI_MODEL=$(jq -r '.ai.model // "sonnet"' "$CONFIG_FILE")
     AI_CALL_BUDGET=$(jq -r '.ai.maxBudgetUsd // 1' "$CONFIG_FILE")
     AI_RUN_BUDGET=$(jq -r '.ai.maxRunBudgetUsd // 5' "$CONFIG_FILE")
     AI_BATCH=$(jq -r '.ai.batchSize // 15' "$CONFIG_FILE")
+    AI_PARALLEL=$(jq -r '.ai.parallel // 4' "$CONFIG_FILE")
     AI_TIMEOUT=${POSTMAN_SYNC_AI_TIMEOUT:-300}
+}
+
+# Usage of every Claude call of this run, summed from the per-call result files (calls run in parallel)
+ai_usage() {
+    local f
+    for f in "$RUN_DIR/ai"/*.result.json; do
+        [[ -e "$f" ]] && jq -c 'select(type == "object")' "$f" 2>/dev/null || true
+    done | jq -s '{calls: length, cost: (map(.total_cost_usd // 0) | add // 0),
+                   in: (map((.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)) | add // 0),
+                   out: (map(.usage.output_tokens // 0) | add // 0), ms: (map(.duration_ms // 0) | add // 0)}'
 }
 
 # claude_call <name> <system prompt> <user prompt file> <schema> <out file>
 # Returns 0 with the structured answer in <out file>; 1 on any failure; 2 when the run budget is spent.
+# Safe to run in parallel: it writes only files named after <name>.
+# A rate-limit or overload answer is retried after AI_RATE_WAIT seconds, then once more after twice that.
 claude_call() {
-    local name=$1 system=$2 user=$3 schema=$4 out=$5 rc=0
-    local dir="$RUN_DIR/ai"
-    if jq -e --argjson m "$AI_RUN_BUDGET" '.cost >= $m' "$dir/usage.json" >/dev/null; then
-        return 2
-    fi
+    local name=$1 system=$2 user=$3 schema=$4 out=$5 rc wait_s=$AI_RATE_WAIT attempt
+    local dir="$RUN_DIR/ai" res="$RUN_DIR/ai/$name.result.json"
     local tmo=(); command -v timeout >/dev/null 2>&1 && tmo=(timeout "$AI_TIMEOUT")
     local model=(); [[ -n "$AI_MODEL" ]] && model=(--model "$AI_MODEL")
-    ( cd "$dir" && "${tmo[@]}" claude -p --system-prompt "$system" --tools "" --strict-mcp-config --mcp-config "$dir/mcp.json" \
-        --setting-sources "" --output-format json --json-schema "$schema" --max-turns 4 \
-        --max-budget-usd "$AI_CALL_BUDGET" --no-session-persistence "${model[@]}" \
-        < "$user" > "$dir/$name.result.json" 2> "$dir/$name.err" ) || rc=$?
-    if jq -e 'type == "object"' "$dir/$name.result.json" >/dev/null 2>&1; then
-        jq --slurpfile r "$dir/$name.result.json" '
-            .calls += 1
-            | .cost += ($r[0].total_cost_usd // 0)
-            | .in += (($r[0].usage.input_tokens // 0) + ($r[0].usage.cache_creation_input_tokens // 0) + ($r[0].usage.cache_read_input_tokens // 0))
-            | .out += ($r[0].usage.output_tokens // 0)
-            | .ms += ($r[0].duration_ms // 0)' "$dir/usage.json" > "$dir/usage.tmp" && mv "$dir/usage.tmp" "$dir/usage.json"
-    fi
-    if [[ $rc -ne 0 ]] || ! jq -e '(.is_error | not) and (.structured_output | type == "object")' "$dir/$name.result.json" >/dev/null 2>&1; then
+    for attempt in 1 2 3; do
+        if jq -e --argjson m "$AI_RUN_BUDGET" '.cost >= $m' <(ai_usage) >/dev/null; then
+            return 2
+        fi
+        rc=0
+        ( cd "$dir" && "${tmo[@]}" claude -p --system-prompt "$system" --tools "" --strict-mcp-config --mcp-config "$dir/mcp.json" \
+            --setting-sources "" --output-format json --json-schema "$schema" --max-turns 4 \
+            --max-budget-usd "$AI_CALL_BUDGET" --no-session-persistence "${model[@]}" \
+            < "$user" > "$res" 2> "$dir/$name.err" ) || rc=$?
+        if [[ $rc -ne 124 && $attempt -lt 3 ]] \
+           && ! jq -e '(.is_error | not) and (.structured_output | type == "object")' "$res" >/dev/null 2>&1 \
+           && { jq -r '.result // empty' "$res" 2>/dev/null; cat "$dir/$name.err"; } 2>/dev/null \
+                | grep -qiE 'rate.?limit|overloaded|\b(429|529)\b'; then
+            log_warn "Claude call $name: rate limited or overloaded; waiting ${wait_s}s before trying again"
+            mv "$res" "$dir/$name.ratelimited-$attempt.result.json" 2>/dev/null || true
+            sleep "$wait_s"
+            wait_s=$((wait_s * 2))
+            continue
+        fi
+        break
+    done
+    if [[ $rc -ne 0 ]] || ! jq -e '(.is_error | not) and (.structured_output | type == "object")' "$res" >/dev/null 2>&1; then
         local why
-        why=$(jq -r '.result // .subtype // empty' "$dir/$name.result.json" 2>/dev/null | head -c 200 || true)
+        why=$(jq -r '.result // .subtype // empty' "$res" 2>/dev/null | head -c 200 || true)
         [[ -n "$why" ]] || why=$(head -c 200 "$dir/$name.err" 2>/dev/null | tr '\n' ' ' || true)
         [[ $rc -eq 124 ]] && why="timed out after ${AI_TIMEOUT}s"
         log_warn "Claude call $name failed${why:+: $why}"
         return 1
     fi
-    jq '.structured_output' "$dir/$name.result.json" > "$out"
-    log_verbose "Claude call $name: $(jq -r '"\(.duration_ms // 0) ms, $\(.total_cost_usd // 0)"' "$dir/$name.result.json")"
+    jq '.structured_output' "$res" > "$out"
+    log_verbose "Claude call $name: $(jq -r '"\(.duration_ms // 0) ms, $\(.total_cost_usd // 0)"' "$res")"
     return 0
 }
 
@@ -1251,57 +1305,106 @@ ai_prompt() {   # ai_prompt <data json file> <out file>
 
 ai_decide() {
     ai_settings
-    mkdir -p "$RUN_DIR/ai"
-    echo '{"mcpServers":{}}' > "$RUN_DIR/ai/mcp.json"
-    echo '{"calls":0,"cost":0,"in":0,"out":0,"ms":0}' > "$RUN_DIR/ai/usage.json"
-    local failed=0
+    local dir="$RUN_DIR/ai" started=$SECONDS
+    mkdir -p "$dir"
+    echo '{"mcpServers":{}}' > "$dir/mcp.json"
+    local failed=0 structure=false pids=() b nb
 
-    # 1. Folders: names, descriptions, folder order, request order
+    # Batches: whole folders of at most ai.batchSize operations (a bigger folder is split), the folder with
+    # the login/register operations first, so batch 1 decides the auth and the variables the others reuse.
+    jq -c --slurpfile code "$SPEC_CODE" --slurpfile D "$RUN_DIR/decisions.json" --argjson size "$AI_BATCH" "$JQ_LIB"'
+      . as $N
+      | def is_auth: test("^POST .*/(login|log-in|signin|sign-in|register|signup|sign-up|token|authenticate)$"; "i");
+        [$code[0] | ops[] | select($N.askOps[.key] != null) | {key, tag: (.op | op_tag)}] as $asked
+      | ($D[0].tagOrder + [$asked[].tag] | reduce .[] as $t ([]; if index([$t]) then . else . + [$t] end)) as $order
+      | [$order[] as $t | [$asked[] | select(.tag == $t)] | select(length > 0)
+         | {auth: any(.[]; .key | is_auth), keys: (sort_by(if .key | is_auth then 0 else 1 end) | map(.key))}]
+      | (map(select(.auth)) + map(select(.auth | not)))
+      | reduce (.[] | .keys) as $g ([];
+          if ($g | length) > $size then . + [range(0; $g | length; $size) as $i | $g[$i:$i + $size]]
+          elif length > 0 and ((.[length - 1] | length) + ($g | length)) <= $size then .[length - 1] += $g
+          else . + [$g] end)
+      | .[]' "$RUN_DIR/needs.json" > "$dir/batches.txt"
+    nb=$(grep -c . "$dir/batches.txt" || true)
+
+    # Wave 1: the folder call and batch 1 at the same time (one after the other with ai.parallel 1)
     if jq -e '(.askTags | length) + (.orderTags | length) > 0 or .needFolderOrder' "$RUN_DIR/needs.json" >/dev/null; then
-        jq --slurpfile code "$SPEC_CODE" "$JQ_LIB"'
-          . as $N | $code[0] as $C
-          | ([$C | ops[] | {key: .key, value: (.op.summary // null)}] | from_entries) as $sum
-          | {tags: ($N.tags | map({key: ., value: {operations: [$N.tagOps[.][] | {key: ., name: $sum[.]}]}}) | from_entries),
-             ask: ($N.askTags | map({key: .tag, value: {want: .want}}) | from_entries),
-             orderTags: $N.orderTags, needFolderOrder: $N.needFolderOrder,
-             fixedNames: [$N.carried.tags[].name]}' "$RUN_DIR/needs.json" > "$RUN_DIR/ai/structure.data.json"
-        ai_prompt "$RUN_DIR/ai/structure.data.json" "$RUN_DIR/ai/structure.prompt.txt"
-        local try ok=false
-        for try in 1 2; do
-            if claude_call "structure-$try" "$AI_SYSTEM_STRUCTURE" "$RUN_DIR/ai/structure.prompt.txt" "$AI_SCHEMA_STRUCTURE" "$RUN_DIR/ai/structure.answer.json"; then
-                validate_structure
-                if [[ ! -s "$RUN_DIR/ai/structure.errors.txt" ]]; then ok=true; break; fi
-                log_warn "Claude's folder answer had $(wc -l < "$RUN_DIR/ai/structure.errors.txt") problem(s)$( [[ $try -eq 1 ]] && echo "; asking once more")"
-                { cat "$RUN_DIR/ai/structure.prompt.txt"; echo; echo "Your previous answer had these problems; answer again with all of them fixed:"; sed 's/^/- /' "$RUN_DIR/ai/structure.errors.txt"; } > "$RUN_DIR/ai/structure.retry.txt"
-                cp "$RUN_DIR/ai/structure.retry.txt" "$RUN_DIR/ai/structure.prompt.txt"
-            else
-                break
-            fi
+        structure=true
+        ai_structure_prepare
+        ( ai_structure_ask; exit 0 ) & pids+=($!)
+    fi
+    if [[ "$nb" -ge 1 ]]; then
+        if [[ "$AI_PARALLEL" -lt 2 ]]; then for b in "${pids[@]}"; do wait "$b" || true; done; fi   # one call at a time
+        ai_ops_prepare 1 "$(sed -n 1p "$dir/batches.txt")"
+        ( ai_ops_ask 1; exit 0 ) & pids+=($!)
+    fi
+    log_info "Asking Claude ($AI_MODEL): $( [[ "$structure" == "true" ]] && echo "folders, ")$nb batch(es) of operations, at most $AI_PARALLEL at a time"
+    for b in "${pids[@]}"; do wait "$b" || true; done
+    if [[ "$structure" == "true" ]]; then ai_structure_finish || failed=$((failed + 1)); fi
+    if [[ "$nb" -ge 1 ]]; then ai_ops_finish 1 || failed=$((failed + 1)); fi
+
+    # Wave 2: the other batches, all with the decisions of wave 1 as context, at most ai.parallel at a time
+    if [[ "$nb" -ge 2 ]]; then
+        for ((b = 2; b <= nb; b++)); do ai_ops_prepare "$b" "$(sed -n "${b}p" "$dir/batches.txt")"; done
+        local running=() keep p
+        for ((b = 2; b <= nb; b++)); do
+            while [[ ${#running[@]} -ge $AI_PARALLEL ]]; do
+                wait -n "${running[@]}" 2>/dev/null || true
+                keep=()
+                for p in "${running[@]}"; do kill -0 "$p" 2>/dev/null && keep+=("$p"); done
+                running=("${keep[@]}")
+            done
+            ( ai_ops_ask "$b"; exit 0 ) & running+=($!)
         done
-        if [[ "$ok" == "true" ]]; then
-            merge_structure
-        else
-            failed=$((failed + 1))
-            echo "Folder names/order: Claude's answer was not usable; the fixed fallback was used" >> "$AI_WARNINGS"
-        fi
+        for p in "${running[@]}"; do wait "$p" || true; done
+        for ((b = 2; b <= nb; b++)); do ai_ops_finish "$b" || failed=$((failed + 1)); done
     fi
 
-    # 2. Operations, in batches; auth operations first so later batches can reuse their variables
-    jq -r '.askOps | to_entries | sort_by(if (.key | test("^POST .*/(login|log-in|signin|sign-in|register|signup|sign-up|token|authenticate)$"; "i")) then 0 else 1 end) | .[].key' \
-        "$RUN_DIR/needs.json" > "$RUN_DIR/ai/ops.order.txt"
-    local total batch=0 keys
-    total=$(grep -c . "$RUN_DIR/ai/ops.order.txt" || true)
-    while [[ $((batch * AI_BATCH)) -lt "$total" ]]; do
-        keys=$(sed -n "$((batch * AI_BATCH + 1)),$(((batch + 1) * AI_BATCH))p" "$RUN_DIR/ai/ops.order.txt" | jq -R . | jq -s -c .)
-        batch=$((batch + 1))
-        ai_operations_batch "$batch" "$keys" || failed=$((failed + 1))
-    done
-
     local u
-    u=$(jq -r '"\(.calls) call(s), \(.in) tokens in / \(.out) out, $\(.cost * 10000 | round / 10000), \(.ms / 1000 | round) s"' "$RUN_DIR/ai/usage.json")
-    AI_STATUS=$u
+    u=$(ai_usage | jq -r --argjson wall "$((SECONDS - started))" '"\(.calls) call(s), \(.in) tokens in / \(.out) out, $\(.cost * 10000 | round / 10000), \($wall) s"')
+    AI_STATUS="$AI_MODEL, $u"
     [[ $failed -eq 0 ]] || AI_STATUS="$AI_STATUS; $failed part(s) fell back to the fixed rules"
+    if [[ -n "$(ls "$RUN_DIR/ai"/*.budget 2>/dev/null)" ]]; then
+        echo "Claude run budget (ai.maxRunBudgetUsd = $AI_RUN_BUDGET) was used up: later operations use the fixed fallback" >> "$AI_WARNINGS"
+    fi
     log_info "Claude: $AI_STATUS"
+}
+
+ai_structure_prepare() {
+    jq --slurpfile code "$SPEC_CODE" "$JQ_LIB"'
+      . as $N | $code[0] as $C
+      | ([$C | ops[] | {key: .key, value: (.op.summary // null)}] | from_entries) as $sum
+      | {tags: ($N.tags | map({key: ., value: {operations: [$N.tagOps[.][] | {key: ., name: $sum[.]}]}}) | from_entries),
+         ask: ($N.askTags | map({key: .tag, value: {want: .want}}) | from_entries),
+         orderTags: $N.orderTags, needFolderOrder: $N.needFolderOrder,
+         fixedNames: [$N.carried.tags[].name]}' "$RUN_DIR/needs.json" > "$RUN_DIR/ai/structure.data.json"
+    ai_prompt "$RUN_DIR/ai/structure.data.json" "$RUN_DIR/ai/structure.prompt.txt"
+}
+
+# Runs in the background: writes structure.answer.json and structure.status (0 usable, 1 not)
+ai_structure_ask() {
+    local dir="$RUN_DIR/ai" try rc
+    echo 1 > "$dir/structure.status"
+    for try in 1 2; do
+        rc=0
+        claude_call "structure-$try" "$AI_SYSTEM_STRUCTURE" "$dir/structure.prompt.txt" "$AI_SCHEMA_STRUCTURE" "$dir/structure.answer.json" || rc=$?
+        [[ $rc -eq 2 ]] && touch "$dir/structure.budget"
+        [[ $rc -eq 0 ]] || return 0
+        validate_structure
+        if [[ ! -s "$dir/structure.errors.txt" ]]; then echo 0 > "$dir/structure.status"; return 0; fi
+        log_warn "Claude's folder answer had $(wc -l < "$dir/structure.errors.txt") problem(s)$( [[ $try -eq 1 ]] && echo "; asking once more")"
+        { cat "$dir/structure.prompt.txt"; echo; echo "Your previous answer had these problems; answer again with all of them fixed:"; sed 's/^/- /' "$dir/structure.errors.txt"; } > "$dir/structure.retry.txt"
+        cp "$dir/structure.retry.txt" "$dir/structure.prompt.txt"
+    done
+}
+
+ai_structure_finish() {
+    if [[ "$(cat "$RUN_DIR/ai/structure.status" 2>/dev/null)" == "0" ]]; then
+        merge_structure
+        return 0
+    fi
+    echo "Folder names/order: Claude's answer was not usable; the fixed fallback was used" >> "$AI_WARNINGS"
+    return 1
 }
 
 validate_structure() {
@@ -1338,9 +1441,9 @@ merge_structure() {
         "$RUN_DIR/decisions.json" > "$RUN_DIR/d.tmp" && mv "$RUN_DIR/d.tmp" "$RUN_DIR/decisions.json"
 }
 
-# One batch of operations: build the data, ask, validate, retry the bad ones once, merge the good ones
-ai_operations_batch() {
-    local n=$1 keys=$2 try
+# Build the data, the check file and the prompt of one batch (from the decisions as they are now)
+ai_ops_prepare() {
+    local n=$1 keys=$2
     local dir="$RUN_DIR/ai"
     jq -n --slurpfile code "$SPEC_CODE" --slurpfile base "$BASELINE_JSON" --slurpfile N "$RUN_DIR/needs.json" \
           --slurpfile D "$RUN_DIR/decisions.json" --slurpfile st "$RUN_DIR/status.json" --argjson keys "$keys" "$JQ_LIB"'
@@ -1380,30 +1483,6 @@ ai_operations_batch() {
              properties: (if ($rb.properties | type) == "object" and ($rb.additionalProperties // false) != true then ($rb.properties | keys) else null end)})' \
         "$dir/ops-$n.data.json" > "$dir/ops-$n.check.json"
     ai_prompt "$dir/ops-$n.data.json" "$dir/ops-$n.prompt.txt"
-    local rc=0
-    for try in 1 2; do
-        rc=0
-        claude_call "ops-$n-$try" "$AI_SYSTEM_OPERATIONS" "$dir/ops-$n.prompt.txt" "$AI_SCHEMA_OPERATIONS" "$dir/ops-$n.answer.json" || rc=$?
-        [[ $rc -eq 0 ]] || break
-        validate_operations "$n"
-        merge_operations "$n"
-        [[ -s "$dir/ops-$n.errors.txt" ]] || return 0
-        if [[ $try -eq 1 ]]; then
-            log_warn "Claude's answer for batch $n had $(wc -l < "$dir/ops-$n.errors.txt") problem(s); asking once more for those operations"
-            jq --slurpfile bad <(jq -R . "$dir/ops-$n.badkeys.txt" | jq -s .) '.asked |= with_entries(select(.key as $k | $bad[0] | index([$k])))' \
-                "$dir/ops-$n.data.json" > "$dir/ops-$n.data2.json"
-            jq --slurpfile bad <(jq -R . "$dir/ops-$n.badkeys.txt" | jq -s .) 'with_entries(select(.key as $k | $bad[0] | index([$k])))' \
-                "$dir/ops-$n.check.json" > "$dir/ops-$n.check2.json"
-            mv "$dir/ops-$n.data2.json" "$dir/ops-$n.data.json"; mv "$dir/ops-$n.check2.json" "$dir/ops-$n.check.json"
-            { ai_prompt "$dir/ops-$n.data.json" /dev/stdout; echo; echo "Your previous answer had these problems; answer again for these operations with all of them fixed:"
-              sed 's/^/- /' "$dir/ops-$n.errors.txt"; } > "$dir/ops-$n.prompt.txt"
-        fi
-    done
-    [[ $rc -eq 2 ]] && echo "Claude run budget (ai.maxRunBudgetUsd = $AI_RUN_BUDGET) was used up: later operations use the fixed fallback" >> "$AI_WARNINGS"
-    local bad
-    bad=$( [[ -s "$dir/ops-$n.badkeys.txt" && $rc -eq 0 ]] && tr '\n' ',' < "$dir/ops-$n.badkeys.txt" | sed 's/,$//; s/,/, /g' || jq -r '.asked | keys | join(", ")' "$dir/ops-$n.data.json")
-    echo "Batch $n: no usable answer for $bad; the fixed fallback was used" >> "$AI_WARNINGS"
-    return 1
 }
 
 validate_operations() {
@@ -1457,7 +1536,57 @@ merge_operations() {
       | (if $a.auth != null and .auth == null and ($errs[0] | map(select(startswith("auth: "))) | length) == 0
            and ($a.auth.loginOperation != null) and ($a.auth.tokenPath != null) then .auth = $a.auth else . end)
       | .aiWarnings = ((.aiWarnings // []) + ($a.warnings // []))' \
-        "$RUN_DIR/decisions.json" > "$RUN_DIR/d.tmp" && mv "$RUN_DIR/d.tmp" "$RUN_DIR/decisions.json"
+        "$dir/ops-$n.delta.json" > "$dir/ops-$n.delta.tmp" && mv "$dir/ops-$n.delta.tmp" "$dir/ops-$n.delta.json"
+}
+
+# Runs in the background: ask, validate, retry the bad operations once. The usable answers go to
+# ops-<n>.delta.json, problems to ops-<n>.warn; ai_ops_finish merges them in batch order.
+ai_ops_ask() {
+    local n=$1 try rc=0 dir="$RUN_DIR/ai"
+    echo '{"ops":{},"auth":null,"aiWarnings":[]}' > "$dir/ops-$n.delta.json"
+    : > "$dir/ops-$n.warn"
+    for try in 1 2; do
+        rc=0
+        claude_call "ops-$n-$try" "$AI_SYSTEM_OPERATIONS" "$dir/ops-$n.prompt.txt" "$AI_SCHEMA_OPERATIONS" "$dir/ops-$n.answer.json" || rc=$?
+        [[ $rc -eq 0 ]] || break
+        validate_operations "$n"
+        merge_operations "$n"
+        if [[ ! -s "$dir/ops-$n.badkeys.txt" ]]; then
+            # every operation is usable; a problem only in the auth answer drops that answer (fixed auth rule)
+            grep -q '^auth: ' "$dir/ops-$n.errors.txt" && echo "Batch $n: Claude's auth answer was not usable ($(grep '^auth: ' "$dir/ops-$n.errors.txt" | head -1 | cut -c7-)); the fixed auth rule is used" >> "$dir/ops-$n.warn"
+            echo 0 > "$dir/ops-$n.status"; return 0
+        fi
+        if [[ $try -eq 1 ]]; then
+            log_warn "Claude's answer for batch $n had $(wc -l < "$dir/ops-$n.errors.txt") problem(s); asking once more for those operations"
+            jq --slurpfile bad <(jq -R . "$dir/ops-$n.badkeys.txt" | jq -s .) '.asked |= with_entries(select(.key as $k | $bad[0] | index([$k])))' \
+                "$dir/ops-$n.data.json" > "$dir/ops-$n.data2.json"
+            jq --slurpfile bad <(jq -R . "$dir/ops-$n.badkeys.txt" | jq -s .) 'with_entries(select(.key as $k | $bad[0] | index([$k])))' \
+                "$dir/ops-$n.check.json" > "$dir/ops-$n.check2.json"
+            mv "$dir/ops-$n.data2.json" "$dir/ops-$n.data.json"; mv "$dir/ops-$n.check2.json" "$dir/ops-$n.check.json"
+            ai_prompt "$dir/ops-$n.data.json" "$dir/ops-$n.prompt.txt"
+            { echo; echo "Your previous answer had these problems; answer again for these operations with all of them fixed:"
+              sed 's/^/- /' "$dir/ops-$n.errors.txt"; } >> "$dir/ops-$n.prompt.txt"
+        fi
+    done
+    [[ $rc -eq 2 ]] && touch "$dir/ops-$n.budget"
+    local bad
+    bad=$( [[ -s "$dir/ops-$n.badkeys.txt" && $rc -eq 0 ]] && tr '\n' ',' < "$dir/ops-$n.badkeys.txt" | sed 's/,$//; s/,/, /g' || jq -r '.asked | keys | join(", ")' "$dir/ops-$n.data.json")
+    echo "Batch $n: no usable answer for $bad; the fixed fallback was used" >> "$dir/ops-$n.warn"
+    echo 1 > "$dir/ops-$n.status"
+}
+
+# Merge one batch's usable answers into decisions.json (one batch at a time, in batch order)
+ai_ops_finish() {
+    local n=$1 dir="$RUN_DIR/ai"
+    if [[ -f "$dir/ops-$n.delta.json" ]]; then
+        jq --slurpfile d "$dir/ops-$n.delta.json" '
+          $d[0] as $d
+          | .ops = reduce ($d.ops | to_entries[]) as $e ((.ops // {}); .[$e.key] = ((.[$e.key] // {}) + $e.value))
+          | (if .auth == null and $d.auth != null then .auth = $d.auth else . end)
+          | .aiWarnings = ((.aiWarnings // []) + $d.aiWarnings)' "$RUN_DIR/decisions.json" > "$RUN_DIR/d.tmp" && mv "$RUN_DIR/d.tmp" "$RUN_DIR/decisions.json"
+    fi
+    cat "$dir/ops-$n.warn" >> "$AI_WARNINGS" 2>/dev/null || true
+    [[ "$(cat "$dir/ops-$n.status" 2>/dev/null)" == "0" ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -1809,7 +1938,7 @@ sync_environments() {
 sync_environment() {
     local env=$1 name base id want
     name="$COLLECTION_NAME - $env"
-    base=$(jq -r --arg e "$env" '.environments[$e].baseUrl' "$CONFIG_FILE"); base=${base%/}
+    base=$(jq -r --arg e "$env" --arg p "$SERVER_PATH" "$JQ_LIB"'.environments[$e].baseUrl | with_base($p)' "$CONFIG_FILE")
     id=$(jq -r --arg e "$env" '.environments[$e].postmanEnvironmentId // empty' "$CONFIG_FILE")
     [[ "$RECREATE" == "true" ]] && id=""
     want="$RUN_DIR/env.$env.want.json"
@@ -2006,20 +2135,24 @@ sync_run() {
     fi
 
     # Options and spec changes need a sync; so does a collection that is out of sync
-    local need_sync=$SPEC_CHANGED
+    local need_sync=$SPEC_CHANGED why="spec changed"
     local old_opts new_opts
     old_opts=$( [[ -n "$BASELINE_FILE" ]] && jq -c '.["x-postman-sync"].syncOptions // null' "$BASELINE_FILE" || echo null)
     new_opts=$(jq -c '.["x-postman-sync"].syncOptions' "$SPEC_UPLOAD")
     if [[ "$old_opts" != "$new_opts" || -z "$BASELINE_FILE" ]]; then
         set_sync_options
+        [[ "$need_sync" == "true" ]] || why="sync options changed"
         need_sync=true
     fi
-    [[ "$COLLECTION_STATE" != "in-sync" ]] && need_sync=true
+    if [[ "$COLLECTION_STATE" != "in-sync" && "$need_sync" != "true" ]]; then
+        need_sync=true
+        why="Postman reported the collection $COLLECTION_STATE"
+    fi
     log_step "Collection"
     if [[ "$need_sync" == "true" ]]; then
         pm_api "Reading the collection before the sync" GET "/collections/$COLLECTION_ID"
         request_list "$PM_OUT" > "$RUN_DIR/requests.before.tsv"
-        sync_collection "$( [[ "$SPEC_CHANGED" == "true" ]] && echo "spec changed" || echo "settings changed")"
+        sync_collection "$why"
     fi
 
     setup_collection
@@ -2052,6 +2185,7 @@ init_config() {
         postman: {workspaceId: "YOUR-WORKSPACE-ID-HERE", collectionName: ($p + " API"),
                   collectionId: null, specId: null, removeOrphans: false},
         openapi: {endpoint: "/v3/api-docs"},
+        ai: {model: "sonnet", maxBudgetUsd: 1, maxRunBudgetUsd: 5, batchSize: 15, parallel: 4},
         environments: {
             local: {baseUrl: "http://localhost:8080", healthEndpoint: "/actuator/health"},
             staging: {baseUrl: "https://staging.example.com"},
@@ -2087,12 +2221,12 @@ dry_run() {
     else
         log_dry "$( [[ "$RECREATE" == "true" ]] && echo "--recreate: would ignore the saved IDs and" || echo "No specId: would") create spec \"$COLLECTION_NAME\" (or use the one spec with that name), generate collection \"$COLLECTION_NAME\" (folders by tag), and save specId/collectionId to the config"
     fi
-    log_dry "Would compare every operation with Postman's copy (sha256) and ask Claude only about new or changed ones$( [[ "$NO_AI" == "true" ]] && echo " (--no-ai: fixed fallback instead)")"
+    log_dry "Would compare every operation with Postman's copy (sha256) and ask Claude ($(jq -r '.ai.model // "sonnet"' "$CONFIG_FILE"), at most $(jq -r '.ai.parallel // 4' "$CONFIG_FILE") calls at a time) only about new or changed ones$( [[ "$NO_AI" == "true" ]] && echo " (--no-ai: fixed fallback instead)")"
     log_dry "Would set the sync options: syncExamples on, deleteOrphanedRequests $REMOVE_ORPHANS (postman.removeOrphans)"
     log_dry "Would set collection auth Bearer {{bearerToken}}, the managed test script and the request map, then sync again"
     local env
     while IFS= read -r env; do
-        log_dry "Would create or update environment \"$COLLECTION_NAME - $env\" (baseUrl, secret bearerToken/loginEmail/loginPassword)"
+        log_dry "Would create or update environment \"$COLLECTION_NAME - $env\" (baseUrl plus the base path of the spec's server, secret bearerToken/loginEmail/loginPassword)"
     done < <(jq -r '.environments | to_entries[] | select(.value.blocked != true) | .key' "$CONFIG_FILE")
     log_dry "Would verify: one request per operation and state in-sync; then print the summary"
 }
