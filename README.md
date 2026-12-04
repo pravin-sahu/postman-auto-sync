@@ -1,101 +1,91 @@
 # postman-sync
 
-Automatically create and sync Postman collections from your API's OpenAPI spec using Claude Code + MCP.
-
-## Quick Start
+Keeps a Postman collection in sync with your service's OpenAPI spec, with one command.
 
 ```bash
-# 1. Copy postman-sync to your project's parent directory
-cp -r postman-sync/ /path/to/your/projects/
-
-# 2. In your API project, create config
-cd your-api-project
-../postman-sync/postman-sync.sh --init
-
-# 3. Edit .postman-sync.json with your Postman workspace ID
-
-# 4. Start your service and run sync
-../postman-sync/postman-sync.sh
+postman-sync.sh [-e env] [--no-ai] [--ai-only] [-c config] ...
 ```
+
+- **The script does all the fixed work** through the Postman REST API (curl + jq): checks, spec upload, collection
+  generation and sync, environments, verification and the report.
+- **Postman builds the collection.** The spec goes to Postman's Spec Hub; Postman generates the collection from it
+  and syncs it on every later run. Claude never builds requests.
+- **Claude only makes decisions**, and only for new or changed endpoints: folder and request names, order,
+  descriptions, example bodies, path variables and which response values to save. It runs headless with **no tools,
+  no MCP and no Postman key**, and returns JSON that the script validates. Without Claude (`--no-ai`, or no `claude`
+  CLI) a fixed fallback is used.
+- **No extra files in your repo:** only `.postman-sync.json`, which stores the spec, collection and environment IDs.
+  Claude's decisions are stored in Postman's copy of the spec (`x-postman-sync` markers), and that copy is the
+  baseline for the next run.
+
+## Quick start
+
+```bash
+cd your-api-project
+/path/to/postman-sync.sh --init          # writes .postman-sync.json
+# edit it: postman.workspaceId (the ID in the workspace URL), collectionName, environments
+export POSTMAN_API_KEY=PMAK-...          # Postman > Settings > API keys; never stored by postman-sync
+# start your service, then:
+/path/to/postman-sync.sh                 # first run: creates the spec, collection and environments
+git add .postman-sync.json && git commit -m "postman-sync IDs"
+```
+
+Run it again whenever the API changes. A run with no API change makes **no** Postman writes and no Claude calls
+(about 8 s).
 
 ## Requirements
 
-- **Claude Code** - Running in terminal
-- **jq** - JSON processor (`sudo apt install jq` or `brew install jq`)
-- **curl** - HTTP client (usually pre-installed)
-- **Postman account** - Free tier works
+| Needed | For |
+|---|---|
+| bash 4.3+, curl, jq | always |
+| `POSTMAN_API_KEY` | every sync (not for `--spec-only` or `--dry-run`) |
+| `claude` CLI, logged in | Claude decisions (optional; otherwise the fixed fallback) |
+| yq (mikefarah v4) | only if the spec endpoint serves YAML |
+| flock | optional; without it a `mkdir` lock is used (macOS) |
+
+Node, npx and the Postman MCP server are **not** needed any more.
+
+## What a run does
+
+1. Checks the config, the key, the service health and the spec (OpenAPI 3.0/3.1 or Swagger 2.0, JSON or YAML).
+2. Compares every endpoint with Postman's copy of the spec (sha256 of the operation, its path parameters and the
+   schemas it uses; the operationId is left out): new, changed, removed, unchanged.
+3. Decides names, order and examples for new or changed endpoints only (Claude or the fallback). Everything else
+   is carried over from Postman's copy.
+4. Uploads the spec copy if it changed, syncs the collection, and sets the collection's Bearer `{{bearerToken}}`
+   auth, two managed scripts (status and time tests, saving the login token and captured IDs) and a request map.
+5. Moves requests of removed endpoints to a **"Removed endpoints"** folder (never deletes them).
+6. Creates or updates one environment per config environment: `<collectionName> - <env>`.
+7. Verifies one request per endpoint and the in-sync state, then prints a summary with the collection URL.
 
 ## Files
 
 | File | Purpose |
-|------|---------|
-| `postman-sync.sh` | Main CLI script |
-| `GUIDE.md` | Detailed step-by-step setup guide |
-| `CLAUDE.md` | Instructions for Claude Code |
-| `.postman-sync.json.template` | Config template |
+|---|---|
+| `postman-sync.sh` | the tool |
+| `GUIDE.md` | full reference: flags, config fields, what is stored where, exit codes, troubleshooting |
+| `.postman-sync.json.template` | config example (or use `--init`) |
+| `CLAUDE.md` | notes for Claude Code working on this tool |
 
-## Usage
+## Known limits
 
-```bash
-# Basic sync
-../postman-sync/postman-sync.sh
+Most of these come from Postman's Spec Hub. See GUIDE.md for details and workarounds.
 
-# Create config file
-../postman-sync/postman-sync.sh --init
-
-# Check MCP is configured
-../postman-sync/postman-sync.sh --check-mcp
-
-# Sync and run API tests
-../postman-sync/postman-sync.sh --run
-
-# View OpenAPI spec only
-../postman-sync/postman-sync.sh --spec-only
-
-# Use staging environment
-../postman-sync/postman-sync.sh -e staging
-
-# Verbose output
-../postman-sync/postman-sync.sh -v
-
-# Ignore the saved collectionId and create a new collection
-../postman-sync/postman-sync.sh --recreate
-```
-
-## Which collection gets synced
-
-The collection is tracked by its ID, not its name:
-
-- **First sync** (`postman.collectionId` is `null`): if the workspace has exactly one collection named
-  `collectionName`, that one is used; if it has none, the script creates an empty one. Either way its UID
-  is saved to `postman.collectionId` in `.postman-sync.json`. **Commit that file** so your team syncs the same collection.
-- **Later syncs** update exactly that collection, even if it was renamed in Postman.
-- The sync **stops with an error** if the saved collection was deleted, is in a different workspace than
-  `workspaceId`, or (on a first sync) several collections share the name. Use `--recreate` to start a new collection.
-- Only one sync per project runs at a time (lock file `.postman-sync.json.lock`, removed automatically; add it to `.gitignore`).
-
-## First Time Setup
-
-1. Get a Postman API key from: https://web.postman.co/settings/me/api-keys
-2. Run `postman-sync.sh` - it will prompt for the key and auto-configure MCP
-3. Restart Claude Code
-4. Run `postman-sync.sh` again
-
-## Documentation
-
-See [GUIDE.md](GUIDE.md) for detailed step-by-step instructions including:
-- Adding OpenAPI to your project (Spring Boot, Node.js, etc.)
-- Configuration options
-- Troubleshooting
-
-## How It Works
-
-```
-Your Service → OpenAPI Spec → postman-sync → Claude + MCP → Postman Collection
-     ↓              ↓              ↓             ↓              ↓
-  Running      /v3/api-docs    Fetches spec   Creates/updates  Ready to use!
-```
-
-## License
-
-MIT
+- **Order applies only to new collections and new requests.** A newly generated collection follows the decided
+  folder and request order. Later syncs never reorder existing requests, and Postman adds new requests at the end
+  of their folder. postman-sync does not reorder existing requests on purpose: you can reorder them by hand.
+- **A renamed folder means new request IDs.** If a tag (folder) is renamed, or a path changes, Postman creates new
+  requests. The old ones go to "Removed endpoints". Decided folder names are never changed for that reason.
+- **Cookie parameters are dropped** by Postman.
+- **Run order across folders:** one folder per tag, so a full collection run may use data before it exists. In the
+  demo API, "Delete product" runs before "Place order" needs that product, and 4 of 19 requests fail in a full
+  run. Each folder on its own works. This is a known limit until the test-case phase.
+- **Synced requests are generated.** "Sync example values" is always on, so Postman resets request bodies,
+  descriptions, headers and saved examples on every sync. Scripts and your own requests are kept. Put lasting
+  changes in your own requests, in scripts or in environment variables.
+- **`postman.removeOrphans: true` also deletes handmade requests** (everything that is not an endpoint of the
+  spec). The default `false` moves removed endpoints to "Removed endpoints" instead.
+- **Switching between branches** that add and remove an endpoint: each time the endpoint comes back, Postman
+  creates a new request, and the old one stays in "Removed endpoints". Delete them there when you no longer need them.
+- **Two first runs at the same time on two machines**, with no IDs in the config yet, create two specs. Commit the
+  config after the first run.

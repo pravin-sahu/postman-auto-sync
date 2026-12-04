@@ -1,310 +1,180 @@
-# Postman Sync - Step-by-Step Guide
+# postman-sync guide
 
-Automatically create and sync Postman collections from your API's OpenAPI spec.
+Reference for postman-sync 3.0. For an overview and the Known limits, see README.md.
 
----
+## 1. Setup
 
-## Before You Start - Check Prerequisites
+1. **Tools:** bash 4.3+, curl and jq. Optional: the `claude` CLI (logged in) for Claude's decisions, yq (mikefarah
+   v4) for YAML specs, flock (Linux; macOS uses a `mkdir` lock instead).
+2. **Postman API key:** Postman → Settings → API keys. Export it in the shell that runs the tool:
 
-### 1. Check if jq is installed
+   ```bash
+   export POSTMAN_API_KEY=PMAK-...
+   ```
 
-```bash
-jq --version
-# Expected: jq-1.6 or similar
-# If not installed: sudo apt install jq (Ubuntu) or brew install jq (Mac)
-```
+   postman-sync never stores, prints or logs it. It must be able to read and write the target workspace.
+3. **Config:** in the project root, run `postman-sync.sh --init`, then edit `.postman-sync.json`
+   (see section 3). The workspace ID is the UUID in the workspace URL.
+4. **The spec must be public** to the tool: the OpenAPI endpoint (springdoc: `/v3/api-docs`) and the health
+   endpoint must answer without a login.
+5. Start the service and run `postman-sync.sh`. **Commit `.postman-sync.json`** after the first run: it now holds
+   the spec, collection and environment IDs, and teammates' runs then update the same objects.
 
-### 2. Check if curl is installed
-
-```bash
-curl --version
-# Expected: curl 7.x or 8.x
-# Usually pre-installed
-```
-
-### 3. Check if Claude Code is running
-
-```bash
-# You should be running this inside Claude Code terminal
-# If not, open Claude Code first
-```
-
-### 4. Check MCP is configured
-
-```bash
-../postman-sync/postman-sync.sh --check-mcp
-# Expected: [OK] Postman MCP is configured
-# If not configured, the script will prompt you for API key on first run
-```
-
----
-
-## Step 1: Add OpenAPI to Your Project (One-Time Setup)
-
-### For Spring Boot MVC:
-
-**1.1 Add dependency to pom.xml:**
-
-```xml
-<dependency>
-    <groupId>org.springdoc</groupId>
-    <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-    <version>2.8.0</version>
-</dependency>
-```
-
-**1.2 Add config to application.properties:**
-
-```properties
-springdoc.api-docs.path=/v3/api-docs
-springdoc.swagger-ui.path=/swagger-ui.html
-springdoc.swagger-ui.operationsSorter=method
-```
-
-**1.3 Rebuild project:**
-
-```bash
-mvn clean compile
-# Expected: BUILD SUCCESS
-```
-
-### For Spring WebFlux (Reactive):
-
-Use `springdoc-openapi-starter-webflux-ui` instead:
-
-```xml
-<dependency>
-    <groupId>org.springdoc</groupId>
-    <artifactId>springdoc-openapi-starter-webflux-ui</artifactId>
-    <version>2.8.0</version>
-</dependency>
-```
-
-### For Node.js / Express:
-
-```bash
-npm install swagger-jsdoc swagger-ui-express
-```
-
----
-
-## Step 2: Create Config File
-
-**2.1 Initialize config:**
-
-```bash
-cd your-project
-../postman-sync/postman-sync.sh --init
-# Expected: [OK] Created: .postman-sync.json
-```
-
-**2.2 Get your Postman Workspace ID:**
-
-1. Go to https://web.postman.co
-2. Open your workspace
-3. Copy ID from URL: `web.postman.co/workspace/THIS-IS-YOUR-ID/overview`
-
-**2.3 Edit .postman-sync.json:**
-
-```bash
-nano .postman-sync.json
-```
-
-Example config:
-
-```json
-{
-  "version": "1.0",
-  "project": {
-    "name": "my-api"
-  },
-  "postman": {
-    "workspaceId": "your-workspace-id-here",
-    "collectionName": "My API"
-  },
-  "openapi": {
-    "endpoint": "/v3/api-docs"
-  },
-  "environments": {
-    "local": {
-      "baseUrl": "http://localhost:8080",
-      "healthEndpoint": "/actuator/health"
-    },
-    "staging": {
-      "baseUrl": "https://staging.example.com",
-      "healthEndpoint": "/actuator/health"
-    },
-    "production": {
-      "baseUrl": "https://api.example.com",
-      "blocked": true
-    }
-  }
-}
-```
-
-**2.4 Verify config:**
-
-```bash
-cat .postman-sync.json | jq .
-# Should show your workspace ID, not "YOUR-WORKSPACE-ID-HERE"
-```
-
----
-
-## Step 3: Start Your Service
-
-**3.1 Start the service:**
-
-```bash
-mvn spring-boot:run -Dspring-boot.run.profiles=local
-# Wait until you see: Started YourApplication (or similar)
-```
-
-**3.2 Verify service is running (in new terminal):**
-
-```bash
-curl -s http://localhost:8080/actuator/health | jq .
-# Expected: {"status":"UP"}
-```
-
-**3.3 Verify OpenAPI endpoint:**
-
-```bash
-curl -s http://localhost:8080/v3/api-docs | jq '.paths | keys'
-# Expected: List of API endpoints
-```
-
----
-
-## Step 4: Run Postman Sync
-
-**4.1 Run sync (from project directory):**
-
-```bash
-cd your-project
-../postman-sync/postman-sync.sh
-```
-
-**Expected output:**
+## 2. Command line
 
 ```
-[OK] Postman MCP already configured
-  Postman Sync v2.0.0
-[INFO] Environment: local
-==> Checking service
-[OK] Service is healthy
-==> Fetching OpenAPI spec
-[OK] Fetched OpenAPI spec: 25 endpoints
-==> Syncing to Postman
-[INFO] Using Claude CLI...
-[INFO] Processing 25 endpoints via MCP - this may take several minutes...
-[OK] Sync complete!
-[OK] Done!
-[INFO] Collection: https://web.postman.co/workspace/...
+postman-sync.sh [options]
 ```
 
-**4.2 Check Postman:**
+| Option | Meaning |
+|---|---|
+| `-e, --env <name>` | Environment from the config (default `local`): the service URL that is checked and fetched |
+| `-c, --config <path>` | Config file (default: `.postman-sync.json` in this folder or the nearest parent) |
+| `--no-ai` | Don't call Claude. New endpoints get the fixed fallback; decisions already stored in Postman are kept |
+| `--ai-only` | Work out the decisions and print them; write nothing to Postman or the config |
+| `--recreate` | Ignore the saved IDs and create a new spec, collection and environments (the old ones stay) |
+| `--spec-only` | Fetch, check and print the spec as JSON (needs only the service) |
+| `-n, --dry-run` | Check the config and print the plan; no network calls |
+| `--init` | Write a `.postman-sync.json` template |
+| `-v, --verbose` / `-q, --quiet` | More output / errors and warnings only |
+| `-h, --help`, `--version` | Help, version |
 
-1. Go to https://web.postman.co
-2. Open your workspace
-3. You should see the new collection
+Environment variables:
 
----
+| Variable | Default | Meaning |
+|---|---|---|
+| `POSTMAN_API_KEY` | (none) | Required for a sync |
+| `POSTMAN_API_URL` | `https://api.getpostman.com` | Postman API base URL (also `postman.apiBaseUrl`) |
+| `NO_COLOR` | | Plain output |
+| `POSTMAN_SYNC_HTTP_TIMEOUT` | 60 | Seconds per Postman API call |
+| `POSTMAN_SYNC_TASK_TIMEOUT` | 300 | Seconds to wait for a generation or sync task |
+| `POSTMAN_SYNC_RETRIES` | 3 | Retries after 429 or 5xx (POST is never retried, see section 7) |
+| `POSTMAN_SYNC_AI_TIMEOUT` | 300 | Seconds per Claude call |
+| `POSTMAN_SYNC_AI_RATE_WAIT` | 30 | Seconds to wait after a Claude rate-limit answer (doubles once) |
 
-## CLI Options
+## 3. Config fields (`.postman-sync.json`)
 
-| Option | Description |
-|--------|-------------|
-| `--init` | Create template config file |
-| `--check-mcp` | Verify MCP is configured |
-| `--run` | Sync AND run API tests |
-| `--spec-only` | Just output OpenAPI spec |
-| `-e staging` | Use staging environment |
-| `-v` | Verbose output |
-| `-n` | Dry run (show what would happen) |
-| `-h` | Show help |
+| Field | Required | Meaning |
+|---|---|---|
+| `postman.workspaceId` | yes | Target workspace (UUID) |
+| `postman.collectionName` | yes | Name for the spec, collection and environments created on the first run |
+| `postman.specId` | written by the tool | Spec Hub spec. Empty: the one spec with `collectionName` is used, or a new one is created |
+| `postman.collectionId` | written by the tool | Collection generated from the spec. Empty: the one generated collection is used, or a new one is generated |
+| `postman.removeOrphans` | no (`false`) | `true` lets Postman **delete** every request that is not an endpoint of the spec, **including handmade requests**. `false` moves requests of removed endpoints to "Removed endpoints" |
+| `postman.apiBaseUrl` | no | Postman API base URL |
+| `openapi.endpoint` | no (`/v3/api-docs`) | Spec path, relative to the environment's `baseUrl` |
+| `environments.<name>.baseUrl` | yes | Service URL for that environment |
+| `environments.<name>.healthEndpoint` | no | Checked before the spec is fetched (only for the `-e` environment) |
+| `environments.<name>.blocked` | no | `true`: never run against it and create no Postman environment for it |
+| `environments.<name>.postmanEnvironmentId` | written by the tool | The Postman environment for it |
+| `ai.model` | no (`"sonnet"`) | Claude model or alias, e.g. `"sonnet"`, `"opus"` |
+| `ai.maxBudgetUsd` | no (1) | Spending cap per Claude call (USD) |
+| `ai.maxRunBudgetUsd` | no (5) | Spending cap per run; later operations use the fallback. With parallel calls, it can be passed by up to 3 calls in flight |
+| `ai.batchSize` | no (15) | Operations per Claude call (1–15) |
+| `ai.parallel` | no (4) | Claude calls at the same time (1–4). Lower it if you hit rate limits |
 
----
+Every field is checked before any network call, and all problems are listed at once. One config = one collection:
+for a second API or a springdoc group, use a second config and `-c`.
 
-## Troubleshooting
+## 4. What is stored where
 
-### Script shows no progress
+| Where | What |
+|---|---|
+| `.postman-sync.json` (your repo) | IDs only: `specId`, `collectionId`, `postmanEnvironmentId`s |
+| Postman spec (Spec Hub), file `index.json` | A copy of your spec plus postman-sync's additions, each marked in `x-postman-sync`: Claude's or the fallback's names, descriptions, examples, path variables, captures; the folder names and order, request order, auth info and sync options at the root. This copy is the baseline: the next run compares against it |
+| Postman collection | Generated by Postman from the spec. postman-sync sets only the collection auth, two managed scripts and the variables `bearerToken`, `postmanSyncRequests` (request ID → endpoint), `postmanSyncOperations`, `postmanSyncAuth`. Your own variables and scripts are kept |
+| Postman environments `<collectionName> - <env>` | `baseUrl` (shared value). `bearerToken`, `loginEmail`, `loginPassword` are secrets with an empty shared value; set your own current values in Postman. Variables you add are kept |
+| Your project code | Never changed |
 
-The sync takes time for large APIs. For 50+ endpoints, expect 3-5 minutes.
+**Base path:** if the spec's server URL has a path (for example `http://localhost:8081/api`, or a Swagger 2.0
+`basePath`), it is added to each environment's `baseUrl` unless the `baseUrl` already ends with it. Example:
+`baseUrl: http://localhost:8081` and server `/api` → environment `baseUrl` `http://localhost:8081/api`.
 
-### "Service not running"
+**Servers:** springdoc writes the URL it was fetched from ("Generated server url"). postman-sync replaces it with
+the first non-blocked environment's `baseUrl`, so `-e local` and `-e staging` don't flip the collection. A server you
+wrote in code is kept.
 
-Check the health endpoint:
+## 5. Claude decisions
 
-```bash
-curl http://localhost:PORT/CONTEXT/actuator/health
-```
+Asked only for what is new or changed (nothing on a run without API changes):
 
-### "Failed to fetch OpenAPI spec"
+- **Folders:** name and description of new tags (springdoc's `xyz-controller` tags only; a real `@Tag` name is
+  code and wins), the folder order when tags were added or removed, and the request order of folders with new
+  endpoints: register, log in, create, list, get, update, other actions, delete last.
+- **Endpoints:** request name (≤ 60 characters, only if the code has no summary), description (only if the code
+  has none; marked `[generated]`), a valid example body, `{{variable}}` path values, values to save from the
+  response (for example `productId` from `id`), and the login/register operations and token path.
+- **Code values always win:** a summary, description or example in your code is never replaced.
+- **Validated:** only asked fields, length limits, unique names per folder, example bodies with every required
+  property and nothing outside the schema, real path parameters and operations. Invalid parts are asked once more,
+  then the fallback is used and the report says so.
+- **Calls:** one folder call, plus batches of whole folders (≤ `ai.batchSize` operations). The folder call and the
+  batch with the login run first; the other batches then run up to `ai.parallel` at a time.
+- **Spec text is data:** it is wrapped and declared as data, so instructions inside it are ignored (and reported).
+- **Fallback** (`--no-ai`, no `claude` CLI, or an invalid answer): folder = tag without `-controller`, Title Case;
+  request = `METHOD /path`; spec order; deterministic example values that follow the schema rules
+  (`format: email` → `{{$randomEmail}}`).
 
-1. Is springdoc dependency in pom.xml?
-2. Did you rebuild? `mvn clean compile`
-3. Test endpoint: `curl http://localhost:PORT/CONTEXT/v3/api-docs`
+Typical cost with `sonnet`: first run of 19 endpoints, 3 calls, about $0.06 and 15 s; one changed endpoint, about
+$0.01; 250 endpoints, about $0.90 and 75 s.
 
-### "Postman MCP not configured"
+## 6. Sync behaviour you should know
 
-First run - enter your API key when prompted, then restart Claude Code.
+- **Generated requests are reset on every sync.** "Sync example values" is always on: Postman rewrites request
+  bodies, descriptions, headers and saved examples from the spec. Request scripts, collection scripts and your own
+  requests are kept. Hand edits also mark the collection out-of-sync, so the next run syncs it back.
+- **Order:** a new collection follows the decided order. Later syncs never reorder existing requests, and new
+  requests go to the end of their folder. postman-sync does not reorder existing requests; you can by hand.
+- **Removed endpoints:** their requests move to "Removed endpoints" (reported, never deleted). Delete them there
+  when you no longer need them, or use `removeOrphans: true` (which also deletes handmade requests).
+- **Renamed paths and folders:** Postman creates new requests (new IDs); the old ones go to "Removed endpoints".
+- **Auth:** without security schemes in the spec, the collection uses Bearer `{{bearerToken}}`. Logging in (or
+  registering) saves the token into the active environment. Log in and register are always sent without a token. If
+  the spec has security schemes, Postman sets the collection auth from them and postman-sync leaves it alone.
+- **Tests:** every synced request checks its documented 2xx status and a response time under 2000 ms.
 
-Get your API key from: https://web.postman.co/settings/me/api-keys
+## 7. Exit codes
 
-### "Config not found"
+| Code | Meaning |
+|---|---|
+| 0 | Success. "Sync complete!" is printed only after verification |
+| 1 | Unexpected error |
+| 2 | Bad command-line arguments |
+| 3 | Setup: missing tool, API key or config problem |
+| 4 | Service down or unhealthy, or the spec can't be fetched or isn't valid |
+| 5 | Postman API error (key, access, not found, task failed or timed out) |
+| 6 | Another postman-sync is running for this project |
+| 7 | Verification failed: an endpoint has no request, or Postman doesn't report the collection in-sync |
 
-Run from project root where `.postman-sync.json` exists:
+A POST that gets no clear answer is never resent blindly: postman-sync looks the object up by its exact name and
+adopts it, retries once if there is none, and stops if there are several.
 
-```bash
-../postman-sync/postman-sync.sh --init
-```
+## 8. Troubleshooting
 
----
+| Message | What to do |
+|---|---|
+| `POSTMAN_API_KEY is not set` | `export POSTMAN_API_KEY=PMAK-...` |
+| `Postman rejected the API key (HTTP 401)` | The key is wrong or revoked: create a new one |
+| `Workspace ... was not found, or this API key's user can't see it` / `this API key is not allowed to do that (HTTP 403)` | Check `postman.workspaceId`; the key's user must be a member of the workspace with edit rights |
+| `Service is not running ... (connection refused)` | Start the service, or check `baseUrl` and `-e` |
+| `needs authentication` (health or spec 401/403) | Make the health and spec endpoints public (`permitAll`) |
+| `Got an HTML page instead of a spec` | `openapi.endpoint` points at Swagger UI; use `/v3/api-docs` |
+| `is YAML, and yq is not installed` | Install mikefarah yq v4, or use the JSON endpoint |
+| `Spec ... no longer exists` / `Collection ... no longer exists` | It was deleted in Postman: run with `--recreate` (or clear the ID) |
+| `Collection ... is not generated from spec ...` | `collectionId` and `specId` don't belong together: fix the config or use `--recreate` |
+| `N specs ... are named "..."` | Put the right one in `postman.specId` |
+| `Postman's copy of spec ... has no postman-sync markers` | Someone replaced the spec in Postman by hand; the run rebuilds it from your code (stored decisions are lost) |
+| `Another postman-sync is already running` (exit 6) | Wait for the other run to finish |
+| `The collection does not match the spec` (exit 7) | Run again; if it stays, open the collection link and check for a request that was deleted by hand |
+| `Claude call ... failed` / `fell back to the fixed rules` | The run still completes with fallback names; check `claude` works (`claude -p hi`) or lower `ai.parallel` for rate limits |
+| Requests fail with 401 in Postman | Set `loginEmail`/`loginPassword` current values in the environment and run "Log in" first |
+| Requests go to the wrong URL | Check the environment's `baseUrl` (it includes the spec's base path, section 4) |
 
-## First Time Setup (New Developer)
+Use `-v` to see every API call (never the key).
 
-```bash
-# 1. Start your service
-cd your-project
-mvn spring-boot:run -Dspring-boot.run.profiles=local
+## 9. Known limits
 
-# 2. In another terminal, run postman-sync (first time)
-../postman-sync/postman-sync.sh
-
-# Script will:
-# - Detect missing MCP config
-# - Prompt for API key
-# - Configure ~/.claude.json
-# - Tell you to restart Claude Code
-
-# 3. Restart Claude Code (exit and reopen)
-
-# 4. Run postman-sync again
-../postman-sync/postman-sync.sh
-# Now it works! Collection created.
-```
-
----
-
-## Examples
-
-```bash
-# Basic sync
-../postman-sync/postman-sync.sh
-
-# Sync and run tests
-../postman-sync/postman-sync.sh --run
-
-# Check if MCP is configured
-../postman-sync/postman-sync.sh --check-mcp
-
-# Just view the OpenAPI spec
-../postman-sync/postman-sync.sh --spec-only
-
-# Use verbose mode for debugging
-../postman-sync/postman-sync.sh -v
-
-# Use staging environment
-../postman-sync/postman-sync.sh -e staging
-```
+See README.md: order only for new collections and new requests; renamed folders and paths give new request IDs;
+cookie parameters are dropped; run order across folders (4 of 19 demo requests fail in a full-collection run until
+the test-case phase); generated requests are reset on sync; `removeOrphans: true` deletes handmade requests;
+branch switching adds copies to "Removed endpoints"; simultaneous first runs on two machines create duplicates.

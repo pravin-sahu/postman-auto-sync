@@ -2,99 +2,40 @@
 
 ## Overview
 
-CLI tool that syncs OpenAPI specs to Postman collections via Claude Code + MCP.
+`postman-sync.sh` keeps a Postman collection in sync with a service's OpenAPI spec. User docs: README.md (overview,
+Known limits) and GUIDE.md (reference). Keep both in step with any behaviour change.
 
-## Architecture
+## Design (fixed: ask the user before changing it)
 
-```
-postman-sync.sh
-       │
-       ├─► Fetches OpenAPI spec from running service
-       │
-       └─► Passes to Claude → Uses Postman MCP → Creates collection
-```
+- One command: `postman-sync.sh [-e env] [--no-ai] [--ai-only] [-c config] ...`
+- The script does all fixed work through the Postman REST API (curl + jq): checks, spec upload, collection
+  generation/sync (Spec Hub), environments, verification, report.
+- Postman builds and updates the collection from the spec. Claude never builds requests.
+- Claude makes decisions only, for new or changed endpoints, in headless `claude -p` calls with no tools
+  (`--tools ""`), no MCP (`--strict-mcp-config` with an empty config), no settings (`--setting-sources ""`) and no
+  Postman key. It answers JSON (`--json-schema`) that the script validates; invalid → one retry → fixed fallback.
+- No extra files in the project: only `.postman-sync.json` (specId, collectionId, environment IDs). Decisions live in
+  Postman's copy of the spec under `x-postman-sync` markers; that copy is the baseline for the next run.
 
-## When User Runs postman-sync
+## Code map (postman-sync.sh)
 
-The script will pipe a prompt to Claude containing:
-1. The OpenAPI specification (JSON)
-2. Instructions to update one Postman collection
-3. The collection's UID and the workspace ID
+| Area | Functions |
+|---|---|
+| Config, key, lock | `find_config`, `validate_config` (one jq pass), `load_api_key`, `acquire_lock` (flock on the config) |
+| Service and spec | `check_service_health`, `fetch_spec`, `make_code_view` (drops Spring Authentication params, finds the server base path) |
+| Postman API | `pm_api` (retries; POST never retried), `pm_create` (adopt by exact name), `pm_wait_task`, `config_set` |
+| Diff | `load_baseline`, `sig_hashes` (sha256, operationId excluded), `diff_operations` |
+| Decisions | `compute_needs`, `fallback_decisions`, `decide`, `ai_decide` (parallel batches), `finish_decisions`, `build_copy` |
+| Spec Hub | `find_spec`, `create_spec`, `resolve_collection`, `generate_collection`, `upload_spec`, `set_sync_options`, `sync_collection` |
+| Collection | `find_stale`/`move_stale` ("Removed endpoints"), `build_collection_patch`, `setup_collection` |
+| Environments, end | `sync_environments`, `verify_sync`, `report` |
 
-The script has already resolved (or created) the collection and saved its UID to
-`postman.collectionId`. **Your job**: Use Postman MCP tools to:
-- Update only the collection with the given UID (it may be empty on a first sync).
-  Never create another collection and never look collections up by name.
-- Import all endpoints from the spec
-- Generate request bodies from schemas
-- Add basic test scripts
+The jq helpers are in `JQ_LIB` (single-quoted: no apostrophes in its comments).
 
-## MCP Configuration
+## Rules when changing it
 
-The script auto-configures `~/.claude.json` with:
-
-```json
-{
-  "mcpServers": {
-    "postman": {
-      "command": "npx",
-      "args": ["-y", "@postman/postman-mcp-server", "--full"],
-      "env": {
-        "POSTMAN_API_KEY": "PMAK-..."
-      }
-    }
-  }
-}
-```
-
-## Key MCP Tools
-
-| Tool | Purpose |
-|------|---------|
-| `getCollection` | Get existing collection |
-| `updateCollection` | Update collection content |
-| `createCollectionFolder` | Create folder for endpoint groups |
-| `createCollectionRequest` | Add request to collection |
-| `runCollection` | Run tests (if --run flag used) |
-
-## Config File (.postman-sync.json)
-
-Each project has this config in its root:
-
-```json
-{
-  "project": { "name": "myca-user-api" },
-  "postman": {
-    "workspaceId": "uuid-here",
-    "collectionName": "My API",
-    "collectionId": null
-  },
-  "openapi": { "endpoint": "/v3/api-docs" },
-  "environments": {
-    "local": {
-      "baseUrl": "http://localhost:8001/users",
-      "healthEndpoint": "/actuator/health"
-    }
-  }
-}
-```
-
-## Expected Behavior
-
-When processing an OpenAPI spec:
-
-1. **Group by tags** - Create folders for each tag
-2. **Create requests** - One request per operation
-3. **Include schemas** - Request/response body examples
-4. **Add tests** - Status code validation, response time checks
-5. **Set baseUrl** - As collection variable
-
-## Troubleshooting
-
-### MCP not working
-- User needs to restart Claude Code after first-time setup
-- Check `~/.claude.json` has postman configured
-
-### Large APIs (50+ endpoints)
-- May take 3-5 minutes to process
-- Script shows progress message
+- Never print the Postman key or any part of a JWT. The key reaches curl through a file descriptor, not argv.
+- Never delete anything in Postman. Stale requests are moved, not deleted; deletion happens only through Postman's
+  own orphan removal when the user sets `postman.removeOrphans: true`.
+- Test against a test workspace only; one config = one collection.
+- Parallel Claude calls must only write files named after their own call or batch; merge in batch order.

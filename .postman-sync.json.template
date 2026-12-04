@@ -6,10 +6,19 @@
   "postman": {
     "workspaceId": "YOUR-WORKSPACE-ID-HERE",
     "collectionName": "Your API Name",
-    "collectionId": null
+    "collectionId": null,
+    "specId": null,
+    "removeOrphans": false
   },
   "openapi": {
     "endpoint": "/v3/api-docs"
+  },
+  "ai": {
+    "model": "sonnet",
+    "maxBudgetUsd": 1,
+    "maxRunBudgetUsd": 5,
+    "batchSize": 15,
+    "parallel": 4
   },
   "environments": {
     "local": {
@@ -17,8 +26,7 @@
       "healthEndpoint": "/actuator/health"
     },
     "staging": {
-      "baseUrl": "https://staging.example.com",
-      "healthEndpoint": "/actuator/health"
+      "baseUrl": "https://staging.example.com"
     },
     "production": {
       "baseUrl": "https://api.example.com",
