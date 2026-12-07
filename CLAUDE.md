@@ -27,7 +27,7 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 | Diff | `load_baseline`, `sig_hashes` (sha256, operationId excluded), `diff_operations` |
 | Decisions | `compute_needs`, `fallback_decisions`, `decide`, `ai_decide` (parallel batches), `finish_decisions`, `build_copy` |
 | Spec Hub | `find_spec`, `create_spec`, `resolve_collection`, `generate_collection`, `upload_spec`, `set_sync_options`, `sync_collection` |
-| Collection | `find_stale`/`move_stale` ("Removed endpoints"), `build_collection_patch`, `setup_collection` |
+| Collection | `restore_returning` (before a sync: requests back into their tag folder, so IDs are kept), `find_stale`/`move_stale` ("Removed endpoints"), `build_collection_patch`, `setup_collection` |
 | Environments, end | `sync_environments`, `verify_sync`, `report` |
 
 The jq helpers are in `JQ_LIB` (single-quoted: no apostrophes in its comments).

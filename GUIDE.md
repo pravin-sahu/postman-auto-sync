@@ -19,6 +19,10 @@ Reference for postman-sync 3.0. For an overview and the Known limits, see README
    endpoint must answer without a login.
 5. Start the service and run `postman-sync.sh`. **Commit `.postman-sync.json`** after the first run: it now holds
    the spec, collection and environment IDs, and teammates' runs then update the same objects.
+6. **In a team:** only one person runs the first sync and commits `.postman-sync.json` (with `specId` and
+   `collectionId`). Everyone else pulls that commit before their first run. A run with empty IDs creates a new spec
+   and collection (or adopts the one with the same name if there is exactly one), so two first runs before the
+   commit give two of each.
 
 ## 2. Command line
 
@@ -127,7 +131,13 @@ $0.01; 250 endpoints, about $0.90 and 75 s.
   requests go to the end of their folder. postman-sync does not reorder existing requests; you can by hand.
 - **Removed endpoints:** their requests move to "Removed endpoints" (reported, never deleted). Delete them there
   when you no longer need them, or use `removeOrphans: true` (which also deletes handmade requests).
-- **Renamed paths and folders:** Postman creates new requests (new IDs); the old ones go to "Removed endpoints".
+- **Endpoints that come back** (branch switch, revert): before the sync, postman-sync moves the request from
+  "Removed endpoints" back to the folder of its tag (the last copy, if there are several). Postman re-links it, so
+  it keeps its ID. Reported as "Moved into their tag folder before the sync".
+- **Tag changed to an existing folder:** the request (one from the request map, never a handmade one) is moved to
+  that folder before the sync and keeps its ID.
+- **Renamed paths, and tags changed to a new folder name:** Postman creates new requests (new IDs); the old ones
+  go to "Removed endpoints".
 - **Auth:** without security schemes in the spec, the collection uses Bearer `{{bearerToken}}`. Logging in (or
   registering) saves the token into the active environment. Log in and register are always sent without a token. If
   the spec has security schemes, Postman sets the collection auth from them and postman-sync leaves it alone.
@@ -162,7 +172,7 @@ adopts it, retries once if there is none, and stops if there are several.
 | `is YAML, and yq is not installed` | Install mikefarah yq v4, or use the JSON endpoint |
 | `Spec ... no longer exists` / `Collection ... no longer exists` | It was deleted in Postman: run with `--recreate` (or clear the ID) |
 | `Collection ... is not generated from spec ...` | `collectionId` and `specId` don't belong together: fix the config or use `--recreate` |
-| `N specs ... are named "..."` | Put the right one in `postman.specId` |
+| `N specs ... are named "..."` | Two first runs happened: put the right one in `postman.specId`, commit the config, and delete the other spec and collection in Postman |
 | `Postman's copy of spec ... has no postman-sync markers` | Someone replaced the spec in Postman by hand; the run rebuilds it from your code (stored decisions are lost) |
 | `Another postman-sync is already running` (exit 6) | Wait for the other run to finish |
 | `The collection does not match the spec` (exit 7) | Run again; if it stays, open the collection link and check for a request that was deleted by hand |
@@ -177,4 +187,5 @@ Use `-v` to see every API call (never the key).
 See README.md: order only for new collections and new requests; renamed folders and paths give new request IDs;
 cookie parameters are dropped; run order across folders (4 of 19 demo requests fail in a full-collection run until
 the test-case phase); generated requests are reset on sync; `removeOrphans: true` deletes handmade requests;
-branch switching adds copies to "Removed endpoints"; simultaneous first runs on two machines create duplicates.
+renamed paths and new folder names give new request IDs; the first sync must be run once, by one person (two first
+runs create duplicates).

@@ -30,6 +30,9 @@ export POSTMAN_API_KEY=PMAK-...          # Postman > Settings > API keys; never 
 git add .postman-sync.json && git commit -m "postman-sync IDs"
 ```
 
+**In a team, one person runs the first sync** and commits `.postman-sync.json` with the `specId` and `collectionId`
+it now holds. Everyone else pulls that commit first and then syncs, so all runs update the same spec and collection.
+
 Run it again whenever the API changes. A run with no API change makes **no** Postman writes and no Claude calls
 (about 8 s).
 
@@ -54,7 +57,9 @@ Node, npx and the Postman MCP server are **not** needed any more.
    is carried over from Postman's copy.
 4. Uploads the spec copy if it changed, syncs the collection, and sets the collection's Bearer `{{bearerToken}}`
    auth, two managed scripts (status and time tests, saving the login token and captured IDs) and a request map.
-5. Moves requests of removed endpoints to a **"Removed endpoints"** folder (never deletes them).
+5. Moves requests of removed endpoints to a **"Removed endpoints"** folder (never deletes them). When an endpoint
+   comes back (for example after a branch switch), its old request is moved back to its folder before the sync, so
+   Postman re-links it and it keeps its ID.
 6. Creates or updates one environment per config environment: `<collectionName> - <env>`.
 7. Verifies one request per endpoint and the in-sync state, then prints a summary with the collection URL.
 
@@ -74,8 +79,10 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
 - **Order applies only to new collections and new requests.** A newly generated collection follows the decided
   folder and request order. Later syncs never reorder existing requests, and Postman adds new requests at the end
   of their folder. postman-sync does not reorder existing requests on purpose: you can reorder them by hand.
-- **A renamed folder means new request IDs.** If a tag (folder) is renamed, or a path changes, Postman creates new
-  requests. The old ones go to "Removed endpoints". Decided folder names are never changed for that reason.
+- **A new folder name means new request IDs.** If an endpoint's tag changes to a folder name that does not exist
+  yet, or its path changes, Postman creates a new request and the old one goes to "Removed endpoints". (If the tag
+  changes to a folder that already exists, postman-sync moves the request there first and the ID is kept.) Decided
+  folder names are never changed for that reason.
 - **Cookie parameters are dropped** by Postman.
 - **Run order across folders:** one folder per tag, so a full collection run may use data before it exists. In the
   demo API, "Delete product" runs before "Place order" needs that product, and 4 of 19 requests fail in a full
@@ -85,7 +92,9 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
   changes in your own requests, in scripts or in environment variables.
 - **`postman.removeOrphans: true` also deletes handmade requests** (everything that is not an endpoint of the
   spec). The default `false` moves removed endpoints to "Removed endpoints" instead.
-- **Switching between branches** that add and remove an endpoint: each time the endpoint comes back, Postman
-  creates a new request, and the old one stays in "Removed endpoints". Delete them there when you no longer need them.
-- **Two first runs at the same time on two machines**, with no IDs in the config yet, create two specs. Commit the
-  config after the first run.
+- **Switching between branches** that add and remove endpoints: the endpoints of the other branch wait in "Removed
+  endpoints" and come back with the same request IDs when you switch back. Copies left there by older versions of
+  postman-sync stay; delete them when you no longer need them.
+- **The first sync must be done once, by one person.** Two first runs with no IDs in the config (two machines, or
+  two people before the config is committed) create two specs and two collections. One person runs the first sync
+  and commits `.postman-sync.json`; everyone else pulls it before syncing.

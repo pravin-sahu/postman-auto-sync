@@ -13,7 +13,7 @@
 #
 set -euo pipefail
 
-VERSION="3.0.0"
+VERSION="3.0.1"
 
 # ---------------------------------------------------------------------------
 # Exit codes
@@ -1849,6 +1849,45 @@ move_stale() {   # move_stale <collection json>
     esac
 }
 
+# Before a sync, put each endpoint's existing request into the folder of its tag, so Postman re-links it and the
+# request keeps its ID (Postman matches requests within the tag folder; otherwise it creates a new request):
+#  - an endpoint that comes back (branch switch): its request in "Removed endpoints" (the last moved there);
+#  - an endpoint whose tag changed to another existing folder: its request (from the request map) in the old folder.
+# Only when the tag folder already exists and holds no request for the endpoint. Handmade requests are not moved.
+RESTORE_REPORT=""
+restore_returning() {   # restore_returning <collection json read before the sync>
+    local coll=$1 owner=${COLLECTION_ID%%-*} n folder
+    jq -c --slurpfile spec "$SPEC_UPLOAD" --arg rf "$REMOVED_FOLDER" "$JQ_LIB"'
+      (((.collection.variable // []) | map(select(.key == "postmanSyncRequests")) | first | .value) // "{}" | try fromjson catch {}) as $prev
+      | ($spec[0] | [ops[] | {key, value: (.op | op_tag)}] | from_entries) as $opFolder
+      | ([.collection.item[]? | select(has("item")) | {key: .name, value: .id}] | from_entries) as $folders
+      | '"$JQ_REQUESTS"' as $reqs
+      | [$reqs | map(select(.key as $k | $opFolder[$k] != null and $opFolder[$k] != $rf)) | group_by(.key)[]
+         | . as $g | $opFolder[$g[0].key] as $want
+         | select($folders[$want] != null and ($g | any(.folder == $want) | not))
+         | ([$g[] | select(.folder != $rf and $prev[.id] == .key)] + [$g[] | select(.folder == $rf)] | if length > 0 then
+              (map(select(.folder != $rf)) | first) // last else empty end)
+         | . + {target: $folders[$want], targetName: $want,
+                why: (if .folder == $rf then "\(.key) is back in the spec" else "tag changed from \"\(.folder)\"" end)}]' \
+        "$coll" > "$RUN_DIR/restore.json"
+    n=$(jq 'length' "$RUN_DIR/restore.json")
+    [[ "$n" -gt 0 ]] || return 0
+    local moved=0
+    for folder in $(jq -r '[.[].target] | unique[]' "$RUN_DIR/restore.json"); do
+        jq --arg o "$owner" --arg f "$folder" '{ids: [.[] | select(.target == $f) | "\($o)-\(.id)"], mode: "move",
+            target: {id: "\($o)-\($f)", model: "folder"}, location: {position: "end"}}' "$RUN_DIR/restore.json" > "$RUN_DIR/restore-transfer.json"
+        PM_ALLOW="000 5xx" pm_api "Moving request(s) into the folder of their tag" POST "/collection-requests-transfers" "$RUN_DIR/restore-transfer.json"
+        case $PM_STATUS in
+            2??) RESTORE_REPORT+=$(jq -r --arg f "$folder" '.[] | select(.target == $f) | "    \(.name) -> \"\(.targetName)\" (\(.why))"' "$RUN_DIR/restore.json")$'\n'
+                 moved=$(( moved + $(jq --arg f "$folder" '[.[] | select(.target == $f)] | length' "$RUN_DIR/restore.json") )) ;;
+            *)   log_warn "Could not move requests into the folder of their tag (HTTP $PM_STATUS); Postman creates new requests for them" ;;
+        esac
+    done
+    RESTORE_REPORT=${RESTORE_REPORT%$'\n'}
+    [[ "$moved" -gt 0 ]] && log_success "Moved $moved request(s) into the folder of their tag before the sync, so they keep their IDs"
+    return 0
+}
+
 spec_has_security() {
     jq -e '((.components.securitySchemes // .securityDefinitions // {}) | length) > 0' "$SPEC_CODE" >/dev/null
 }
@@ -2067,6 +2106,7 @@ report() {
         printf '  Warnings:\n' >&2
         { cat "$AI_WARNINGS"; jq -r '(.aiWarnings // [])[]' "$RUN_DIR/decisions.json"; } | head -n 20 | sed 's/^/    - /' >&2
     fi
+    [[ -n "$RESTORE_REPORT" ]] && printf '  Moved into their tag folder before the sync (same request IDs):\n%s\n' "$RESTORE_REPORT" >&2
     [[ -n "$STALE_REPORT" ]] && printf '  Moved to "%s":\n%s\n' "$REMOVED_FOLDER" "$STALE_REPORT" >&2
     if [[ -s "$RUN_DIR/requests.before.tsv" ]]; then
         request_list "$RUN_DIR/collection.final.json" > "$RUN_DIR/requests.after.tsv"
@@ -2152,6 +2192,8 @@ sync_run() {
     if [[ "$need_sync" == "true" ]]; then
         pm_api "Reading the collection before the sync" GET "/collections/$COLLECTION_ID"
         request_list "$PM_OUT" > "$RUN_DIR/requests.before.tsv"
+        cp "$PM_OUT" "$RUN_DIR/collection.before.json"
+        [[ "$SPEC_CHANGED" == "true" ]] && restore_returning "$RUN_DIR/collection.before.json"
         sync_collection "$why"
     fi
 
