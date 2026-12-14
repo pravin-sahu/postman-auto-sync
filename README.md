@@ -51,7 +51,7 @@ Run it again whenever the API changes. A run with no API change makes **no** Pos
 | yq (mikefarah v4) | only if the spec endpoint serves YAML |
 | flock | optional; without it a `mkdir` lock is used (macOS) |
 
-Node, npx and the Postman MCP server are **not** needed (only for the optional `mcp/` helper).
+Node, npx and the Postman MCP server are **not** needed any more.
 
 ## What a run does
 
@@ -88,7 +88,6 @@ export PSYNC_USER_EMAIL=... PSYNC_USER_PASSWORD=...     # with "auth": {"user": 
 | `GUIDE.md` | full reference: flags, config fields, what is stored where, exit codes, troubleshooting |
 | `.postman-sync.json.template` | config example (or use `--init`) |
 | `CLAUDE.md` | notes for Claude Code working on this tool |
-| `mcp/` | optional read-only Postman MCP setup for Claude Code (GUIDE.md section 11) |
 
 ## Known limits
 

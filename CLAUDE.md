@@ -36,7 +36,6 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 | Tests: targets, tokens, HTTP | `run_tests` (in a subshell; writes `$TEST_DIR/summary.*`), `test_targets`, `is_local_url`, `test_token` (env → `auth` → hidden prompt), `test_login`/`test_client_credentials`/`test_command_token` (set `TOKOUT`), `test_refresh`, `test_http` (token via fd), `test_secrets` |
 | Tests: plan, run, review | `test_endpoints`, `test_batches`, `test_script_cases`, `test_plan_prepare`/`_ask`/`_validate`/`_steps`, `test_auto_setup`, `test_run_batch` (captures, 403→admin, 401→refresh), `test_auto_cleanup`, `test_record` (redacts), `test_review_*`, `test_verdicts` |
 | Tests: examples, report | `test_save_examples` (jq `put_example`, `clear_tool_examples`, `carry_hand_made`; `code_view` ignores them), `test_summary`, `test_report`; exit 8 at the end of `sync_run` |
-| MCP helper | `mcp/` (`.mcp.json` pinned server, `settings.json` read tools, `guard.sh` PreToolUse hook, `start.sh`) |
 
 The jq helpers are in `JQ_LIB` and `JQ_TEST` (single-quoted: no apostrophes in their comments).
 

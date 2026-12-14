@@ -295,29 +295,3 @@ with all examples is about 170 KB.
 
 In the collection, Postman names each saved response after the response description (for example "Bad Request"),
 so several examples of one status share that name; Claude's name is the example summary in the spec.
-
-## 11. Optional: Postman MCP helper for Claude Code
-
-`mcp/` holds a read-only setup for asking Claude Code about this project's collection and spec while you work:
-
-| File | Purpose |
-|---|---|
-| `mcp/.mcp.json` | The Postman MCP server, pinned (`@postman/postman-mcp-server@2.15.0 --full`); the key comes from `${POSTMAN_API_KEY}` |
-| `mcp/settings.json` | Allows only its read tools and runs the guard before every MCP call |
-| `mcp/guard.sh` | PreToolUse hook (bash + jq): only read tools, and only the workspace, collection, spec and environments in the nearest `.postman-sync.json`. Everything else (create, update, delete, run, other collections and workspaces, other MCP servers) is blocked with exit 2; any error blocks too |
-| `mcp/start.sh` | Starts `claude` with exactly these files: `--mcp-config mcp/.mcp.json --strict-mcp-config --settings mcp/settings.json` |
-
-```bash
-cd your-api-project            # the folder with .postman-sync.json
-export POSTMAN_API_KEY=PMAK-...
-/path/to/postman-sync/mcp/start.sh
-```
-
-Nothing is added to your project. Example questions:
-
-- "Which requests in my collection have no saved 400 example?"
-- "Show the saved examples of POST /api/products and what the 409 one means."
-- "Compare the spec in Spec Hub with the collection: is anything out of sync?"
-- "Which endpoints answer 403 for a normal user?"
-
-Writes are blocked on purpose: changes go through `postman-sync.sh`, so the spec stays the single source.
