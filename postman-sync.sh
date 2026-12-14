@@ -867,6 +867,19 @@ def login_example($op; $S):
       | ([$props[] | select(test("^(password|pass|pwd)$"))] | first) as $pw
       | if $id == null or $pw == null then null else {($id): "{{loginEmail}}", ($pw): "{{loginPassword}}"} end
     end;
+# A request body whose schema is a list (List<Dto> in code) gets a list example: Claude is asked for one item,
+# so a generated example that is not a list is wrapped in [ ]. Examples written in the code are never changed.
+def list_bodies($S):
+  if (.requestBody.content | type) == "object" then
+    (.["x-postman-sync"].generated // []) as $gen
+    | reduce (.requestBody.content | keys[]) as $mt (.;
+        .requestBody.content[$mt] as $c
+        | if $c.example != null and ($c.example | type) != "array"
+             and (($c.schema // {}) | resolve($S) | .type) == "array"
+             and ($gen | index([["requestBody", "content", $mt, "example"]]))
+          then .requestBody.content[$mt].example = [$c.example] else . end)
+  else . end;
+
 def build_op($k; $m; $p; $d; $S; $T; $loginKey; $loginEx):
   (if ((.summary // "") | length) == 0 then .summary = ($d.summary // "\($m | ascii_upcase) \($p)") | mark(["summary"]) else . end)
   | (if ((.description // "") | length) == 0 and (($d.description // "") | length) > 0
@@ -903,7 +916,8 @@ def build_op($k; $m; $p; $d; $S; $T; $loginKey; $loginEx):
               | if $ex == null then . else .responses[$rc].content[$mt].example = $ex | mark(["responses", $rc, "content", $mt, "example"]) end
             end)
       else . end)
-  | (if (($d.captures // {}) | length) > 0 then .["x-postman-sync"].captures = $d.captures else . end);
+  | (if (($d.captures // {}) | length) > 0 then .["x-postman-sync"].captures = $d.captures else . end)
+  | (if $d.aiPending != null then .["x-postman-sync"].aiPending = $d.aiPending else . end);
 '
 
 SPEC_CODE=""
@@ -973,8 +987,20 @@ diff_operations() {
       | {status: ($n | to_entries | map(.key as $k | .value as $h
                      | {key: $k, value: (if ($o | has($k)) | not then "new" elif $o[$k] == $h then "unchanged" else "changed" end)}) | from_entries),
          removed: [$o | keys[] | select(. as $k | $n | has($k) | not)]}' > "$RUN_DIR/status.json"
+    # An unchanged endpoint whose Claude answer was not usable last time (marker aiPending, or a stored fallback
+    # name "METHOD /path") is asked again, once: status "retry". Not with --no-ai or without the claude CLI.
+    if [[ -n "$BASELINE_FILE" && "$NO_AI" != "true" ]] && command -v claude >/dev/null 2>&1; then
+        jq --slurpfile base "$BASELINE_FILE" "$JQ_LIB"'
+          ([$base[0] | ops[] | select(.op | type == "object")
+            | (.op["x-postman-sync"] // {}) as $x
+            | select(if $x.aiPending != null then ($x.aiPending.tries // 0) < 1
+                     else (($x.generated // []) | index([["summary"]])) and .op.summary == .key end)
+            | .key]) as $pending
+          | .status |= with_entries(.key as $k | if .value == "unchanged" and ($pending | index([$k])) then .value = "retry" else . end)' \
+            "$RUN_DIR/status.json" > "$RUN_DIR/status.tmp" && mv "$RUN_DIR/status.tmp" "$RUN_DIR/status.json"
+    fi
     local counts
-    counts=$(jq -r '[.status[]] as $s | "\([$s[] | select(. == "new")] | length) new, \([$s[] | select(. == "changed")] | length) changed, \(.removed | length) removed, \([$s[] | select(. == "unchanged")] | length) unchanged"' "$RUN_DIR/status.json")
+    counts=$(jq -r '[.status[]] as $s | "\([$s[] | select(. == "new")] | length) new, \([$s[] | select(. == "changed")] | length) changed, \(.removed | length) removed, \([$s[] | select(. == "unchanged")] | length) unchanged" + ([$s[] | select(. == "retry")] | length | if . > 0 then ", \(.) to ask Claude again" else "" end)' "$RUN_DIR/status.json")
     log_info "Operations compared with Postman's copy: $counts"
 }
 
@@ -1027,8 +1053,8 @@ compute_needs() {
                     | any((($bo["x-postman-sync"].generated // [])[]); . == ["summary"]) as $stickySummary
                     | ([($op.parameters // [])[] | select(type == "object" and .in == "path" and .example == null and .examples == null) | .name]) as $pp
                     | ((($op.requestBody.content // {}) | to_entries | map(select(.key | test("json|^\\*/\\*$"))) | first) // null) as $jb
-                    | ((if (($op.summary // "") | length) == 0 and ($s == "new" or ($stickySummary | not)) then ["summary"] else [] end)
-                       + (if $s == "new" and (($op.description // "") | length) == 0 then ["description"] else [] end)
+                    | ((if (($op.summary // "") | length) == 0 and ($s == "new" or $s == "retry" or ($stickySummary | not)) then ["summary"] else [] end)
+                       + (if ($s == "new" or $s == "retry") and (($op.description // "") | length) == 0 then ["description"] else [] end)
                        + (if $jb != null and $jb.value.example == null and $jb.value.examples == null then ["exampleBody"] else [] end)
                        + (if ($pp | length) > 0 then ["pathParamVars"] else [] end)
                        + (if $o.method == "post" then ["captures"] else [] end)) as $want
@@ -1097,7 +1123,16 @@ finish_decisions() {
             decided: ((($o.op.summary // "") | length) == 0 and $ST[.key] != "unchanged" and $D.ops[.key].summary != null)}] as $names
       | [$names | group_by(.tag)[] | group_by(.name | ascii_downcase)[] | select(length > 1) | .[] | select(.decided) | .key] as $clash
       | reduce $clash[] as $k (.; .ops[$k] |= del(.summary))
-      | .nameClashes = $clash' "$RUN_DIR/decisions.json" > "$RUN_DIR/d.tmp" && mv "$RUN_DIR/d.tmp" "$RUN_DIR/decisions.json"
+      | .nameClashes = $clash
+      # pending Claude decisions: tries counts the runs that asked again (asked again at most once)
+      | .ops |= with_entries(.key as $k | (.value.aiPending // null) as $p
+          | if $p == null then . else
+              ($ST[$k] == "retry") as $again
+              | ([$C | ops[] | select(.key == $k)][0]) as $o
+              | ((if $again and $B != null then ($B.paths[$o.path][$o.method]["x-postman-sync"].aiPending.tries // 0) + 1 else 0 end)) as $tries
+              | .value.aiPending = {fields: $p, tries: $tries}
+            end)
+      | reduce $clash[] as $k (.; .ops[$k].aiPending = {fields: ["summary"], tries: 1})' "$RUN_DIR/decisions.json" > "$RUN_DIR/d.tmp" && mv "$RUN_DIR/d.tmp" "$RUN_DIR/decisions.json"
     local clashes
     clashes=$(jq -r '.nameClashes | join(", ")' "$RUN_DIR/decisions.json")
     [[ -n "$clashes" ]] && echo "Request names that would repeat in their folder fell back to METHOD /path: $clashes" >> "$AI_WARNINGS"
@@ -1165,6 +1200,7 @@ build_copy() {
               then .value as $cop
                    | .value = ($B.paths[$p][$m] | if ($cop | has("operationId")) then .operationId = $cop.operationId else del(.operationId) end)
               else .value |= build_op($k; $m; $p; ($D.ops[$k] // {}); $S; $T; $loginKey; $loginEx) end
+            | .value |= list_bodies($S)
           else . end))
       # folder order and request order: tags array and paths in the decided order
       | ($code.tags // null) as $codeRootTags
@@ -1223,7 +1259,7 @@ The user message contains data between <api-data> and </api-data>: operations, s
 Answer only for the operations in "asked", and only with the fields in each operation's "want" list. Use the operation keys exactly as given.
 - summary: the request name. At most 60 characters, starts with a verb, plain words, e.g. "Create product", "List my orders", "Change user role". It must differ from the names already in its folder ("context.folderNames") and from your other names in the same folder.
 - description: one or two plain sentences, at most 300 characters: what the operation does and, if the path or name shows it, who may call it. Do not invent behaviour that the spec does not show.
-- exampleBody: a realistic JSON object for the request body that is valid against the request schema: every required property, the right types and formats, enum values, minimum/maximum, minLength/maxLength and patterns; amounts with at most 2 decimals. Use "{{$randomEmail}}" for the email of a new account, "{{loginEmail}}" and "{{loginPassword}}" for log-in credentials, and "{{name}}" for an id that is saved from another response (see context.variables and your captures).
+- exampleBody: a realistic example of the request body that is valid against the request schema. Its shape follows the schema: an object schema -> a JSON object; an array of objects -> ONE object (an item; it is sent as a list); an array of plain values (strings, numbers) -> a JSON array of 1-3 such values; a plain string or number schema -> that value. Include every required property, the right types and formats, enum values, minimum/maximum, minLength/maxLength and patterns; amounts with at most 2 decimals. Use "{{$randomEmail}}" for the email of a new account, "{{loginEmail}}" and "{{loginPassword}}" for log-in credentials, and "{{name}}" for an id that is saved from another response (see context.variables and your captures).
 - pathParamVars: for each path parameter listed, "{{name}}" with a camelCase variable name such as "{{productId}}". Reuse a name from context.variables when it means the same thing.
 - captures: only for operations that create something or log in: {"productId": "id"} maps a variable name (camelCase) to a dotted path in the 2xx JSON response. Use {} when nothing is worth saving. Do not capture tokens (the tool saves the token itself).
 - auth: only when context.askAuth is true, otherwise null. loginOperation and registerOperation are operation keys from context.allOperations (null if there is none); tokenPath is the dotted path of the access token in the login response.
@@ -1475,12 +1511,22 @@ ai_ops_prepare() {
           allOperations: (if $D.auth == null then [$ops[].key] else [] end)
         }
       }' > "$dir/ops-$n.data.json"
-    # Required properties of each request body, for validation (not sent)
+    # Shape and required properties of each request body, for validation (not sent).
+    # body.kind: object | list-object (Claude gives one item) | list-value | value (plain string/number/boolean) | any
     jq --slurpfile code "$SPEC_CODE" "$JQ_LIB"'
       ($code[0] | schemas) as $S
-      | .asked | map_values(((.requestBody.schema // {}) | resolve($S)) as $rb
-          | {want, pathParams, required: ($rb.required // []),
-             properties: (if ($rb.properties | type) == "object" and ($rb.additionalProperties // false) != true then ($rb.properties | keys) else null end)})' \
+      | def stype: (.type // null) | if type == "array" then (map(select(. != "null")) | first) else . end;
+        def plain: IN("string", "integer", "number", "boolean");
+        def obj_check: {required: (.required // []),
+                        properties: (if (.properties | type) == "object" and (.additionalProperties // false) != true then (.properties | keys) else null end)};
+      .asked | map_values(((.requestBody.schema // {}) | resolve($S)) as $rb
+          | {want, pathParams,
+             body: ($rb | if stype == "array" or has("items") then ((.items // {}) | resolve($S)) as $it
+                            | if ($it | stype) == "object" or ($it | has("properties")) then {kind: "list-object"} + ($it | obj_check)
+                              elif ($it | stype | plain) then {kind: "list-value", type: ($it | stype), enum: ($it.enum // null)}
+                              else {kind: "any"} end
+                          elif (stype | plain) then {kind: "value", type: stype, enum: (.enum // null)}
+                          else {kind: "object"} + obj_check end)})' \
         "$dir/ops-$n.data.json" > "$dir/ops-$n.check.json"
     ai_prompt "$dir/ops-$n.data.json" "$dir/ops-$n.prompt.txt"
 }
@@ -1491,30 +1537,45 @@ validate_operations() {
           --argjson askAuth "$(jq '.context.askAuth' "$dir/ops-$n.data.json")" '
       def varname: test("^[A-Za-z][A-Za-z0-9_]*$");
       def simple_path: test("^[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z0-9_$]+)*$");
+      # exampleBody against the body shape (see ai_ops_prepare): an object, a list item or list, or a plain value
+      def is_type($t): if $t == "integer" then type == "number" and floor == . elif $t == "number" then type == "number"
+                       elif $t == "boolean" then type == "boolean" else type == "string" end;
+      def obj_problems($b; $what): if type != "object" then "\($what) must be a JSON object"
+                                   else (($b.required // [])[] as $p | select(has($p) | not) | "\($what) lacks the required property \($p)"),
+                                        (if $b.properties != null then (keys[] | select(. as $p | $b.properties | index([$p]) | not)
+                                         | "\($what) has \(.), which is not a property of the request schema") else empty end) end;
+      def value_problems($b; $what): . as $v | if is_type($b.type) | not then "\($what) must be of type \($b.type)"
+                                     elif $b.enum != null and ($b.enum | index([$v]) | not) then "\($what) must be one of \($b.enum | map(tostring) | join(", "))"
+                                     else empty end;
+      def body_problems($b): ($b.kind // "object") as $kind
+        | if $kind == "any" then empty
+          elif $kind == "value" then value_problems($b; "exampleBody")
+          elif $kind == "list-value" then
+            (if type == "array" then (if length == 0 then "exampleBody must not be an empty list" else (.[] | value_problems($b; "every exampleBody item")) end)
+             else value_problems($b; "exampleBody (one item of the list)") end)
+          elif $kind == "list-object" then
+            (if type == "array" then (if length == 0 then "exampleBody must not be an empty list" else (.[] | obj_problems($b; "exampleBody item")) end)
+             else obj_problems($b; "exampleBody (one item of the list)") end)
+          else obj_problems($b; "exampleBody") end;
       . as $a | $q[0] as $q | $all[0] as $all
-      | [ (($a.operations // {}) | keys[] | select($q[.] == null) | {key: ., msg: "this operation was not asked about"}),
+      | [ (($a.operations // {}) | keys[] | select($q[.] == null) | {key: ., field: "-", msg: "this operation was not asked about"}),
           ($q | to_entries[] | .key as $k | .value as $w | (($a.operations // {})[$k] // null) as $r
-           | if $r == null then {key: $k, msg: "missing from operations"} else
-               (($r | keys[] | select(. as $f | $w.want | index([$f]) | not) | {key: $k, msg: "field \(.) was not asked for"}),
-                ($w.want[] | select($r[.] == null) | {key: $k, msg: "\(.) is missing"}),
+           | if $r == null then {key: $k, field: "*", msg: "missing from operations"} else
+               (($r | keys[] | select(. as $f | $w.want | index([$f]) | not) | {key: $k, field: ., msg: "field \(.) was not asked for"}),
+                ($w.want[] | select($r[.] == null) | {key: $k, field: ., msg: "\(.) is missing"}),
                 (if $r.summary != null and (($r.summary | type) != "string" or ($r.summary | length) == 0 or ($r.summary | length) > 60 or ($r.summary | test("\n")))
-                 then {key: $k, msg: "summary must be 1-60 characters on one line"} else empty end),
+                 then {key: $k, field: "summary", msg: "summary must be 1-60 characters on one line"} else empty end),
                 (if $r.description != null and (($r.description | type) != "string" or ($r.description | length) > 500)
-                 then {key: $k, msg: "description must be text of at most 500 characters"} else empty end),
-                (if $r.exampleBody != null then
-                   (if ($r.exampleBody | type) != "object" then {key: $k, msg: "exampleBody must be a JSON object"}
-                    else ($w.required[] | select(. as $p | $r.exampleBody | has($p) | not) | {key: $k, msg: "exampleBody lacks the required property \(.)"}),
-                         (if $w.properties != null then ($r.exampleBody | keys[] | select(. as $p | $w.properties | index([$p]) | not)
-                                                         | {key: $k, msg: "exampleBody has \(.), which is not a property of the request schema"}) else empty end) end)
-                 else empty end),
+                 then {key: $k, field: "description", msg: "description must be text of at most 500 characters"} else empty end),
+                (if $r.exampleBody != null then ($r.exampleBody | body_problems($w.body // {kind: "object"}) | {key: $k, field: "exampleBody", msg: .}) else empty end),
                 (($r.pathParamVars // {}) | to_entries[]
-                 | .key as $pk | if ($w.pathParams | index([$pk]) | not) then {key: $k, msg: "pathParamVars.\(.key) is not a path parameter of this operation"}
-                   elif (.value | type) != "string" or (.value | test("^\\{\\{[A-Za-z][A-Za-z0-9_]*\\}\\}$") | not) then {key: $k, msg: "pathParamVars.\(.key) must look like {{productId}}"}
+                 | .key as $pk | if ($w.pathParams | index([$pk]) | not) then {key: $k, field: "pathParamVars", msg: "pathParamVars.\(.key) is not a path parameter of this operation"}
+                   elif (.value | type) != "string" or (.value | test("^\\{\\{[A-Za-z][A-Za-z0-9_]*\\}\\}$") | not) then {key: $k, field: "pathParamVars", msg: "pathParamVars.\(.key) must look like {{productId}}"}
                    else empty end),
-                (if ($w.want | index(["pathParamVars"])) then ($w.pathParams[] | select((($r.pathParamVars // {})[.] // null) == null) | {key: $k, msg: "pathParamVars.\(.) is missing"}) else empty end),
+                (if ($w.want | index(["pathParamVars"])) then ($w.pathParams[] | select((($r.pathParamVars // {})[.] // null) == null) | {key: $k, field: "pathParamVars", msg: "pathParamVars.\(.) is missing"}) else empty end),
                 (($r.captures // {}) | to_entries[]
-                 | if (.key | varname | not) then {key: $k, msg: "capture variable \(.key) is not a valid name"}
-                   elif (.value | type) != "string" or (.value | simple_path | not) then {key: $k, msg: "capture path for \(.key) must be a simple dotted path"}
+                 | if (.key | varname | not) then {key: $k, field: "captures", msg: "capture variable \(.key) is not a valid name"}
+                   elif (.value | type) != "string" or (.value | simple_path | not) then {key: $k, field: "captures", msg: "capture path for \(.key) must be a simple dotted path"}
                    else empty end))
              end),
           (if $askAuth and $a.auth != null then
@@ -1522,17 +1583,24 @@ validate_operations() {
               | if $v != null and ($all | index([$v]) | not) then {key: "auth", msg: "auth.\($f) is not an operation key"} else empty end),
              (if ($a.auth.tokenPath // null) != null and ($a.auth.tokenPath | simple_path | not) then {key: "auth", msg: "auth.tokenPath must be a simple dotted path"} else empty end)
            else empty end)
-        ] | map("\(.key): \(.msg)") | .[]' "$dir/ops-$n.answer.json" > "$dir/ops-$n.errors.txt"
-    sed -E 's/^(.*): [^:]*$/\1/' "$dir/ops-$n.errors.txt" | sort -u | grep -v '^auth$' > "$dir/ops-$n.badkeys.txt" || true
+        ]' "$dir/ops-$n.answer.json" > "$dir/ops-$n.errors.json"
+    jq -r '.[] | "\(.key): \(.msg)"' "$dir/ops-$n.errors.json" > "$dir/ops-$n.errors.txt"
+    # an extra operation that was not asked about is ignored (merge uses only asked operations)
+    jq -r '[.[] | select(.key != "auth" and .field != "-") | .key] | unique[]' "$dir/ops-$n.errors.json" > "$dir/ops-$n.badkeys.txt"
+    # operation -> fields with a problem ("*" = the whole operation), for keeping the good fields after the retry
+    jq 'map(select(.key != "auth" and .field != "-")) | group_by(.key) | map({key: .[0].key, value: (map(.field // "*") | unique)}) | from_entries' \
+        "$dir/ops-$n.errors.json" > "$dir/ops-$n.badfields.json"
 }
 
-merge_operations() {
-    local n=$1 dir="$RUN_DIR/ai"
-    jq --slurpfile a "$dir/ops-$n.answer.json" --slurpfile q "$dir/ops-$n.check.json" \
-       --slurpfile bad <(jq -R . "$dir/ops-$n.badkeys.txt" | jq -s .) --slurpfile errs <(jq -R . "$dir/ops-$n.errors.txt" | jq -s .) '
-      $a[0] as $a | $q[0] as $q
-      | reduce ($q | keys[] | select(. as $k | $bad[0] | index([$k]) | not)) as $k (.;
-          .ops[$k] = ((.ops[$k] // {}) + (($a.operations[$k] // {}) | with_entries(select(.key as $f | $q[$k].want | index([$f]))))))
+merge_operations() {   # merge_operations <batch> [partial]: partial also keeps the usable fields of operations with problems
+    local n=$1 partial=${2:-false} dir="$RUN_DIR/ai"
+    jq --slurpfile a "$dir/ops-$n.answer.json" --slurpfile q "$dir/ops-$n.check.json" --argjson partial "$( [[ "$partial" == partial ]] && echo true || echo false)" \
+       --slurpfile bf "$dir/ops-$n.badfields.json" --slurpfile errs <(jq -R . "$dir/ops-$n.errors.txt" | jq -s .) '
+      $a[0] as $a | $q[0] as $q | $bf[0] as $bf
+      | reduce ($q | keys[] | select(. as $k | $bf[$k] == null or ($partial and ($bf[$k] | index(["*"]) | not)))) as $k (.;
+          ($bf[$k] // []) as $badf
+          | .ops[$k] = ((.ops[$k] // {}) + (($a.operations[$k] // {})
+                         | with_entries(select(.key as $f | ($q[$k].want | index([$f])) and ($badf | index([$f]) | not))))))
       | (if $a.auth != null and .auth == null and ($errs[0] | map(select(startswith("auth: "))) | length) == 0
            and ($a.auth.loginOperation != null) and ($a.auth.tokenPath != null) then .auth = $a.auth else . end)
       | .aiWarnings = ((.aiWarnings // []) + ($a.warnings // []))' \
@@ -1569,9 +1637,27 @@ ai_ops_ask() {
         fi
     done
     [[ $rc -eq 2 ]] && touch "$dir/ops-$n.budget"
+    if [[ $rc -eq 0 && -s "$dir/ops-$n.badkeys.txt" ]]; then
+        # After the retry: keep every usable field; only the fields that still have a problem use the fixed rule
+        merge_operations "$n" partial
+        # the fields that still use the fixed rule are asked again on the next run (marker aiPending)
+        jq --slurpfile bf "$dir/ops-$n.badfields.json" --slurpfile q "$dir/ops-$n.check.json" '
+          reduce ($bf[0] | to_entries[] | select($q[0][.key] != null)) as $e (.;
+            .ops[$e.key].aiPending = (if ($e.value | index(["*"])) then $q[0][$e.key].want else ($e.value | map(select(. as $f | $q[0][$e.key].want | index([$f])))) end))' \
+            "$dir/ops-$n.delta.json" > "$dir/ops-$n.delta.tmp" && mv "$dir/ops-$n.delta.tmp" "$dir/ops-$n.delta.json"
+        jq -r --arg n "$n" --slurpfile e "$dir/ops-$n.errors.json" 'to_entries[] | .key as $k
+            | if (.value | index(["*"])) then "Batch \($n): no usable answer for \($k); the fixed fallback was used"
+              else "Batch \($n): \($k): the fixed rule was used for \(.value | join(", ")) (\([$e[0][] | select(.key == $k) | .msg][0])); the rest of the answer from Claude is kept" end' \
+            "$dir/ops-$n.badfields.json" >> "$dir/ops-$n.warn"
+        if jq -e 'any(.[]; index(["*"]))' "$dir/ops-$n.badfields.json" >/dev/null; then echo 1 > "$dir/ops-$n.status"; else echo 0 > "$dir/ops-$n.status"; fi
+        return 0
+    fi
     local bad
     bad=$( [[ -s "$dir/ops-$n.badkeys.txt" && $rc -eq 0 ]] && tr '\n' ',' < "$dir/ops-$n.badkeys.txt" | sed 's/,$//; s/,/, /g' || jq -r '.asked | keys | join(", ")' "$dir/ops-$n.data.json")
     echo "Batch $n: no usable answer for $bad; the fixed fallback was used" >> "$dir/ops-$n.warn"
+    # asked again on the next run (marker aiPending)
+    jq --slurpfile d "$dir/ops-$n.data.json" 'reduce ($d[0].asked | to_entries[]) as $e (.; .ops[$e.key].aiPending = $e.value.want)' \
+        "$dir/ops-$n.delta.json" > "$dir/ops-$n.delta.tmp" && mv "$dir/ops-$n.delta.tmp" "$dir/ops-$n.delta.json"
     echo 1 > "$dir/ops-$n.status"
 }
 
@@ -2088,10 +2174,11 @@ report() {
     local s="$RUN_DIR/status.json" kind limit=10
     [[ "$VERBOSE" == "true" ]] && limit=100000
     log_step "Summary"
-    printf '  Operations: %s\n' "$(jq -r '[.status[]] as $s | "\([$s[] | select(. == "new")] | length) added, \([$s[] | select(. == "changed")] | length) updated, \(.removed | length) removed, \([$s[] | select(. == "unchanged")] | length) unchanged"' "$s")" >&2
+    printf '  Operations: %s\n' "$(jq -r '[.status[]] as $s | "\([$s[] | select(. == "new")] | length) added, \([$s[] | select(. == "changed")] | length) updated, \(.removed | length) removed, \([$s[] | select(. == "unchanged")] | length) unchanged" + ([$s[] | select(. == "retry")] | length | if . > 0 then ", \(.) asked Claude again" else "" end)' "$s")" >&2
     jq -r --argjson l "$limit" '
         ([.status | to_entries[] | select(.value == "new") | .key] | {k: "added", v: .}),
         ([.status | to_entries[] | select(.value == "changed") | .key] | {k: "updated", v: .}),
+        ([.status | to_entries[] | select(.value == "retry") | .key] | {k: "asked Claude again", v: .}),
         (.removed | {k: "removed", v: .})
         | .k as $k | (.v[:$l][] | "    \($k): \(.)"), (if (.v | length) > $l then "    ... and \(.v | length - $l) more \($k) (use -v)" else empty end)' "$s" >&2
     if [[ -n "$BASELINE_FILE" ]]; then

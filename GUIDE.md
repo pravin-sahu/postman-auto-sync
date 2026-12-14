@@ -108,6 +108,12 @@ Asked only for what is new or changed (nothing on a run without API changes):
 - **Endpoints:** request name (≤ 60 characters, only if the code has no summary), description (only if the code
   has none; marked `[generated]`), a valid example body, `{{variable}}` path values, values to save from the
   response (for example `productId` from `id`), and the login/register operations and token path.
+- **Body shapes:** an object; a list of objects (`List<Dto>`: Claude decides one item, sent as `[ {...} ]`); a list
+  of plain values (`List<String>`: `["{{userUuid}}"]`); a plain value. Each is checked against its schema.
+- **Only the broken part falls back:** if one field of Claude's answer is still invalid after the retry (for
+  example the example body), only that field uses the fixed rule; the name and description are kept.
+- **Asked again once:** an endpoint whose Claude answer was not usable is marked in Postman's copy and asked again
+  on the next run (once; not with `--no-ai`). Endpoints stored with a fallback name `METHOD /path` are asked again too.
 - **Code values always win:** a summary, description or example in your code is never replaced.
 - **Validated:** only asked fields, length limits, unique names per folder, example bodies with every required
   property and nothing outside the schema, real path parameters and operations. Invalid parts are asked once more,
