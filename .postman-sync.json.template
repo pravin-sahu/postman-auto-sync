@@ -20,6 +20,25 @@
     "batchSize": 15,
     "parallel": 4
   },
+  "auth": {
+    "user": {
+      "type": "login",
+      "emailEnv": "PSYNC_USER_EMAIL",
+      "passwordEnv": "PSYNC_USER_PASSWORD"
+    }
+  },
+  "tests": {
+    "enabled": true,
+    "maxCasesPerEndpoint": 12,
+    "timeoutSeconds": 15,
+    "sensitiveFields": [
+      "password",
+      "accessToken",
+      "refreshToken",
+      "token",
+      "secret"
+    ]
+  },
   "environments": {
     "local": {
       "baseUrl": "http://localhost:8080",

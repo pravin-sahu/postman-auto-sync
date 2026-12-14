@@ -3,7 +3,7 @@
 Keeps a Postman collection in sync with your service's OpenAPI spec, with one command.
 
 ```bash
-postman-sync.sh [-e env] [--no-ai] [--ai-only] [-c config] ...
+postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<METHOD /path>"] [-c config] ...
 ```
 
 - **The script does all the fixed work** through the Postman REST API (curl + jq): checks, spec upload, collection
@@ -14,6 +14,10 @@ postman-sync.sh [-e env] [--no-ai] [--ai-only] [-c config] ...
   descriptions, example bodies, path variables and which response values to save. It runs headless with **no tools,
   no MCP and no Postman key**, and returns JSON that the script validates. Without Claude (`--no-ai`, or no `claude`
   CLI) a fixed fallback is used.
+- **Then it tests what changed** against your local service and saves the real responses as examples (Part 2):
+  Claude plans the cases and reviews the answers (JSON only, no tools, never a token); the script gets the token,
+  sends every request with curl, redacts secrets and puts the examples into the spec copy, so they survive every
+  later sync. No change = no tests, no prompt, no Claude call.
 - **No extra files in your repo:** only `.postman-sync.json`, which stores the spec, collection and environment IDs.
   Claude's decisions are stored in Postman's copy of the spec (`x-postman-sync` markers), and that copy is the
   baseline for the next run.
@@ -42,11 +46,12 @@ Run it again whenever the API changes. A run with no API change makes **no** Pos
 |---|---|
 | bash 4.3+, curl, jq | always |
 | `POSTMAN_API_KEY` | every sync (not for `--spec-only` or `--dry-run`) |
-| `claude` CLI, logged in | Claude decisions (optional; otherwise the fixed fallback) |
+| `claude` CLI, logged in | Claude decisions (optional; otherwise the fixed fallback) and tests (needed for them) |
+| your service on localhost, a user token | tests (optional; otherwise they are skipped) |
 | yq (mikefarah v4) | only if the spec endpoint serves YAML |
 | flock | optional; without it a `mkdir` lock is used (macOS) |
 
-Node, npx and the Postman MCP server are **not** needed any more.
+Node, npx and the Postman MCP server are **not** needed (only for the optional `mcp/` helper).
 
 ## What a run does
 
@@ -63,6 +68,18 @@ Node, npx and the Postman MCP server are **not** needed any more.
 6. Creates or updates one environment per config environment: `<collectionName> - <env>`.
 7. Verifies one request per endpoint and the in-sync state, then prints a summary with the collection URL.
 
+Between steps 3 and 4, for new or changed endpoints (and `--retest`), on a local environment only: get a token
+(`PSYNC_USER_TOKEN`, `auth.user` in the config, or a hidden prompt), build script cases (one invalid value each, no
+token, bad token), let Claude plan success, business-rule, 404 and 403 cases with setup and cleanup, check the plan,
+run it with curl, redact, let Claude review, and add the good answers as paired examples to the spec copy. They are
+uploaded and synced in the same single upload. Exit 8 = synced, but the tests found possible bugs. Details: GUIDE.md
+section 10.
+
+```bash
+export PSYNC_USER_EMAIL=... PSYNC_USER_PASSWORD=...     # with "auth": {"user": {"type": "login", ...}} in the config
+/path/to/postman-sync.sh -e local                       # sync, then test what changed
+```
+
 ## Files
 
 | File | Purpose |
@@ -71,6 +88,7 @@ Node, npx and the Postman MCP server are **not** needed any more.
 | `GUIDE.md` | full reference: flags, config fields, what is stored where, exit codes, troubleshooting |
 | `.postman-sync.json.template` | config example (or use `--init`) |
 | `CLAUDE.md` | notes for Claude Code working on this tool |
+| `mcp/` | optional read-only Postman MCP setup for Claude Code (GUIDE.md section 11) |
 
 ## Known limits
 
@@ -86,7 +104,7 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
 - **Cookie parameters are dropped** by Postman.
 - **Run order across folders:** one folder per tag, so a full collection run may use data before it exists. In the
   demo API, "Delete product" runs before "Place order" needs that product, and 4 of 19 requests fail in a full
-  run. Each folder on its own works. This is a known limit until the test-case phase.
+  run. Each folder on its own works. The tests of postman-sync do not depend on this: they run their own steps.
 - **Synced requests are generated.** "Sync example values" is always on, so Postman resets request bodies,
   descriptions, headers and saved examples on every sync. Scripts and your own requests are kept. Put lasting
   changes in your own requests, in scripts or in environment variables.
@@ -98,3 +116,23 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
 - **The first sync must be done once, by one person.** Two first runs with no IDs in the config (two machines, or
   two people before the config is committed) create two specs and two collections. One person runs the first sync
   and commits `.postman-sync.json`; everyone else pulls it before syncing.
+- **Tests run only against localhost**, only for new, changed or `--retest` endpoints, and need a user token and the
+  `claude` CLI. An endpoint whose test was skipped (for example no token) is not tested again by itself on the next
+  run; use `--retest "<METHOD /path>"`.
+- **Tests change data in the local service.** They create and delete their own data, and they restore the calling
+  account when a case changes it. Data without a DELETE endpoint (for example orders) or still in use stays and is
+  listed ("left in the service"). Use a local test database.
+- **No fixed IDs in changes:** PUT, PATCH and DELETE (and POST with a path ID) run only on IDs created in the same
+  run, so "not found" cases are planned only for GET.
+- **The admin role is learned at run time:** the spec does not say which endpoints need admin; a 403 with the user
+  token is sent once more with the admin token. Without an admin token those endpoints are not tested.
+- **Possible bugs are Claude's judgement** (for example a public GET without a token). Exit 8 says "look at these";
+  it does not fail the sync.
+- **Only JSON request bodies** are tested; multipart and form bodies are not.
+- **Examples added in the collection itself are reset** by "Sync example values"; add lasting examples in the spec
+  (your code or the Spec Hub copy).
+- **A hand-made example added in the Spec Hub copy** of an endpoint that has not changed since postman-sync 3.1 makes
+  that endpoint look changed once (it is then re-tested, and the example is kept).
+- **Saved responses are named by status in the collection** ("Bad Request"): Postman names them from the response
+  description, one per status. Claude's names ("400 - name too long") are the example summaries in the spec. Each
+  saved response is paired with its own request body and parameters.
