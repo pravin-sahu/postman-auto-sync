@@ -15,7 +15,9 @@ postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<METHOD /p
   no MCP and no Postman key**, and returns JSON that the script validates. Without Claude (`--no-ai`, or no `claude`
   CLI) a fixed fallback is used.
 - **Then it tests what changed** against your local service and saves the real responses as examples (Part 2):
-  Claude plans the cases and reviews the answers (JSON only, no tools, never a token); the script gets the token,
+  Claude reads your controllers, services, security config and exception handler (read-only Read/Grep/Glob, guarded:
+  no secrets, no ignored or local-profile files, nothing outside the project), plans the cases and reviews the
+  answers (JSON only, never a token); the script gets the token,
   sends every request with curl, redacts secrets and puts the examples into the spec copy, so they survive every
   later sync. No change = no tests, no prompt, no Claude call.
 - **No extra files in your repo:** only `.postman-sync.json`, which stores the spec, collection and environment IDs.
@@ -70,7 +72,7 @@ Node, npx and the Postman MCP server are **not** needed any more.
 
 Between steps 3 and 4, for new or changed endpoints (and `--retest`), on a local environment only: get a token
 (`PSYNC_USER_TOKEN`, `auth.user` in the config, or a hidden prompt), build script cases (one invalid value each, no
-token, bad token), let Claude plan success, business-rule, 404 and 403 cases with setup and cleanup, check the plan,
+token, bad token), let Claude read the code and plan success, business-rule, 404 and 403 cases with setup and cleanup, check the plan,
 run it with curl, redact, let Claude review, and add the good answers as paired examples to the spec copy. They are
 uploaded and synced in the same single upload. Exit 8 = synced, but the tests found possible bugs. Details: GUIDE.md
 section 10.
@@ -123,9 +125,14 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
   listed ("left in the service"). Use a local test database.
 - **No fixed IDs in changes:** PUT, PATCH and DELETE (and POST with a path ID) run only on IDs created in the same
   run, so "not found" cases are planned only for GET.
-- **The admin role is learned at run time:** the spec does not say which endpoints need admin; a 403 with the user
-  token is sent once more with the admin token. Without an admin token those endpoints are not tested.
-- **Possible bugs are Claude's judgement** (for example a public GET without a token). Exit 8 says "look at these";
+- **Admin and public endpoints come from reading the code** (Spring security config and annotations), and are
+  listed in the report with file and line for you to check. A 403 the code did not predict is still sent once more
+  with the admin token. Without an admin token admin-only endpoints are not tested.
+- **Claude reads the project's source code** (read-only, through the guard hook). Secrets, ignored files, `.git`,
+  keystores and `application-*`/`bootstrap-*` profile configs are blocked; a secret kept in another tracked file
+  would still be readable, so keep secrets out of tracked files.
+- **Possible bugs are Claude's judgement**, except auth surprises (access the code does not grant), which are always
+  possible bugs. Exit 8 says "look at these";
   it does not fail the sync.
 - **Only JSON request bodies** are tested; multipart and form bodies are not.
 - **Examples added in the collection itself are reset** by "Sync example values"; add lasting examples in the spec

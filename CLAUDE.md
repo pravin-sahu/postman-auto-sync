@@ -15,7 +15,10 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
   (`--tools ""`), no MCP (`--strict-mcp-config` with an empty config), no settings (`--setting-sources ""`) and no
   Postman key. It answers JSON (`--json-schema`) that the script validates; invalid → one retry → fixed fallback.
 - Testing (Part 2): after the decisions, for new/changed/`--retest` endpoints and a local `baseUrl` only. Claude
-  plans and reviews only (same headless call, JSON validated, retry, fallback). The script gets the token, builds
+  plans and reviews only (same headless call, JSON validated, retry, fallback), and these two calls may read the
+  project's code: `--tools`/`--allowedTools "Read,Grep,Glob"`, `--permission-mode dontAsk`, the rest disallowed,
+  `--max-turns 12`, run in the project root, every tool call through the fail-closed code guard (PreToolUse hook,
+  exit 2). Auth surprises are always possible bugs. The script gets the token, builds
   script cases, sends every request with curl, redacts, and merges paired examples into the spec copy before the
   single upload. Tokens only in shell variables (curl reads them from a file descriptor). Exit 8 = possible bugs.
 - No extra files in the project: only `.postman-sync.json` (specId, collectionId, environment IDs). Decisions live in
@@ -34,6 +37,7 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 | Collection | `restore_returning` (before a sync: requests back into their tag folder, so IDs are kept), `find_stale`/`move_stale` ("Removed endpoints"), `build_collection_patch`, `setup_collection` |
 | Environments, end | `sync_environments`, `verify_sync`, `report` |
 | Tests: targets, tokens, HTTP | `run_tests` (in a subshell; writes `$TEST_DIR/summary.*`), `test_targets`, `is_local_url`, `test_token` (env → `auth` → hidden prompt), `test_login`/`test_client_credentials`/`test_command_token` (set `TOKOUT`), `test_refresh`, `test_http` (token via fd), `test_secrets` |
+| Tests: code access | `CODE_GUARD` (the hook), `project_root`, `code_guard_setup`; `claude_call` with `CC_CODE=true`; `test_code_facts`, `test_apply_facts`, `surprise` (JQ_TEST) |
 | Tests: plan, run, review | `test_endpoints`, `test_batches`, `test_script_cases`, `test_plan_prepare`/`_ask`/`_validate`/`_steps`, `test_auto_setup`, `test_run_batch` (captures, 403→admin, 401→refresh), `test_auto_cleanup`, `test_record` (redacts), `test_review_*`, `test_verdicts` |
 | Tests: examples, report | `test_save_examples` (jq `put_example`, `clear_tool_examples`, `carry_hand_made`; `code_view` ignores them), `test_summary`, `test_report`; exit 8 at the end of `sync_run` |
 

@@ -246,15 +246,22 @@ asked again in a terminal); if that fails, testing stops and the report shows wh
    missing, `maxLength`+1, `minLength`-1, below `minimum` / above `maximum` (exclusive bounds respected), an invalid
    `email`/`date`/`date-time`/`uuid`, a value outside the `enum`, a wrong type, too few/too many items; no token and
    a malformed token → 401. Expected status: the documented 400/422, else 400; 401 for auth.
-2. **Claude plans** (one call per batch, same batches, model, parallel calls and budget as the decisions):
-   a success case, business rules (409 duplicate, state rules, delete in use), 404 with ID 999999 on GETs, 403 with
-   the user token on admin endpoints, and the setup/cleanup steps that create and delete what the cases need. Unique
-   values use `{{run}}` (a tag per run).
+2. **Claude reads the code and plans** (one call per batch, same batches, model, parallel calls and budget as the
+   decisions; up to 12 turns per call). It first reads the security config, the exception handler and the
+   controllers and services of the endpoints, then plans a success case, business rules from the code (409 more than
+   stock, wrong state change, duplicate, delete in use), 404 with ID 999999 on GETs, 403 with the user token on
+   admin endpoints, and the setup/cleanup steps that create and delete what the cases need. Expectations follow the
+   code; the spec stays the contract (a 5xx is never expected, and a check in the code that is stricter than the
+   spec gets a case that hits it). It also lists the public and admin-only endpoints it found, each with file, line
+   and rule. Unique values use `{{run}}` (a tag per run).
 3. **The plan is checked:** known endpoints only, only documented query and header parameters (never
    Authorization/Cookie/Host), no URLs or hosts, variables only after a step captures them, PUT/PATCH/DELETE (and
    POST with a path ID) only on IDs created by a POST in this run (never a fixed ID, never the log-in), a cleanup step
    that restores the calling account when a case changes it (`PUT /users/me`), at most `maxCasesPerEndpoint` cases.
+   Each code fact must name a known endpoint, a file of the project and a line in it.
    Invalid → asked once more → fallback: the script cases plus one success case from the decided example.
+   Then the facts are applied: steps on admin-only endpoints use the admin token (except 403 cases), and the
+   no-token script case of a public endpoint expects its documented 2xx.
 4. **Run** with curl, only to the local `baseUrl`: setup → cases (deletes last) → cleanup, `--max-time
    timeoutSeconds`. Status, content type, `Location`, body (≤ 50 KB) and time are recorded. A failed setup step
    skips the steps that depend on it. A 403 with the user token where 403 was not expected is sent once more with
@@ -265,8 +272,10 @@ asked again in a terminal); if that fails, testing stops and the report shows wh
    password is `{{loginPassword}}` and the email of the log-in body `{{loginEmail}}`.
 6. **Claude reviews** each case (one call per batch): `expected`, `learned` (another status that is fine for this
    API, with a reason), `possible-bug` (with a reason) or `plan-error`, plus an example name ("400 - name too long",
-   at most 60 characters). Checked; invalid → once more → by status only (match = expected, 5xx = possible bug,
-   other = not saved).
+   at most 60 characters). Claude may read the code here too. Checked; invalid → once more → by status only
+   (match = expected, 5xx = possible bug, other = not saved). **Auth surprises are always possible bugs**, whatever
+   the review says: a 2xx without a token or with a malformed one on an endpoint the code does not make public, or
+   a 2xx with the user token on an admin-only endpoint or where 403 was expected.
 7. **Saved** (expected and learned cases with a response body): one paired example with the same key in the
    request body, the path and query parameters the case set, and the response at its real status and content type.
    An undocumented status gets a plain response description. Possible bugs and plan errors are reported, never
@@ -274,8 +283,16 @@ asked again in a terminal); if that fails, testing stops and the report shows wh
    default.
 
 **What Claude sees and never sees:** Claude sees the trimmed endpoint details, the decided examples, the script
-cases, the roles and, for the review, the redacted (trimmed) answers. It never sees a token, a password, the
-Postman key or your code, has no tools, and never runs anything: the script sends every request.
+cases, the roles, for the review the redacted (trimmed) answers, and the project's source code through read-only
+tools. The plan and review calls run in the project root (the git root, else the config's folder) with only Read,
+Grep and Glob (Bash, Write, Edit, NotebookEdit, WebFetch, WebSearch and all MCP servers are off, no settings files
+are loaded, sessions are not saved). A PreToolUse hook checks every tool call and blocks it (exit 2; any error
+blocks too) when the path is outside the project root, gitignored (`git check-ignore`), in `.git/`, a `.env*`,
+`*.pem`, `*.key`, `*.jks`, `*.p12`, `*.pfx` or `*.keystore` file, an `application-*` or `bootstrap-*` profile config
+(local or secret values), or a file that holds a private key, a JWT or a password or token of this run. A folder
+search may only list file names (the content of each file is then read through the same check). Claude never sees a
+token, a password or the Postman key, and never runs anything: the script sends every request. The Part 1 decision
+call has no tools.
 
 **Where examples live:** in Postman's copy of the spec (the same file as the decisions), marked in
 `x-postman-sync.generatedExamples` (keys), `examplePaths` (what the tool added) and `exampleBackups` (a single
@@ -286,11 +303,14 @@ place still exists). Examples you add in the collection itself are reset by "Syn
 Above 8 MB the spec keeps only the first example per status, with a warning (Spec Hub's limit is 10 MB).
 
 **Report:** endpoints tested; cases (expected / learned / possible bugs / skipped); every possible bug on one line;
-examples saved; where each token came from (never the value); Claude cost and time for the plan and the review.
+examples saved; where each token came from (never the value); Claude calls, tokens, cost, time and turns for the
+plan and the review; "Public endpoints (per code)" and "Admin-only endpoints (per code)", each with file, line and
+rule, for a person to check.
 Exit 8 = the sync worked but there are possible bugs.
 
-Typical figures (demo API, 19 endpoints, `sonnet`): first run 118 cases, 79 examples, tests $0.31 (plan $0.145,
-review $0.167), whole run 132 s; one changed endpoint about $0.03 and 40 s; no change 0 calls, 8 s. The spec copy
+Typical figures (demo API, 19 endpoints, `sonnet`, code-aware): first run 115 cases, 79 examples, tests $0.42-0.48
+(plan about $0.25-0.28 with 21 turns, review about $0.17-0.20), whole run 88-98 s; one changed endpoint about $0.07
+and 43 s; no change 0 calls, 11 s. The spec copy
 with all examples is about 170 KB.
 
 In the collection, Postman names each saved response after the response description (for example "Bad Request"),
