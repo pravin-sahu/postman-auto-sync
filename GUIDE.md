@@ -59,6 +59,7 @@ Environment variables:
 | `POSTMAN_SYNC_AI_TIMEOUT` | 300 | Seconds per Claude call |
 | `POSTMAN_SYNC_AI_RATE_WAIT` | 30 | Seconds to wait after a Claude rate-limit answer (doubles once) |
 | `PSYNC_USER_TOKEN`, `PSYNC_ADMIN_TOKEN` | | Tokens for the tests (first choice, section 10). Never stored or printed |
+| `PSYNC_HEADER_<NAME>` | | Value of a header the code requires (section 10), e.g. `PSYNC_HEADER_X_INTERNAL_SECRET`. Never stored, printed or shown to Claude |
 
 ## 3. Config fields (`.postman-sync.json`)
 
@@ -182,7 +183,28 @@ $0.01; 250 endpoints, about $0.90 and 75 s.
 | 5 | Postman API error (key, access, not found, task failed or timed out) |
 | 6 | Another postman-sync is running for this project |
 | 7 | Verification failed: an endpoint has no request, or Postman doesn't report the collection in-sync |
-| 8 | The sync succeeded, but the tests found possible bugs (listed under "Tests" in the summary). Skipped tests are exit 0 with a warning |
+| 8 | The sync succeeded, but the tests found possible bugs (listed under "Tests" in the summary) |
+| 9 | The sync succeeded, but some tests could not run: a token was rejected during the run, the service stopped, a token or header value is missing, the claude CLI is missing, or testing failed. The message lists what was not run, by endpoint, with the exact `--retest` command. 9 comes before 8: when tests are incomplete, the possible bugs of the cases that ran are listed too |
+
+Tests skipped on purpose (`--no-test`, `--no-ai`, `tests.enabled: false`, nothing changed, a non-local environment)
+are exit 0.
+
+**Messages.** Every failure or skip has the same form:
+
+```
+✖ Testing stopped: the user token was rejected (HTTP 401) at PUT /api/users/me [s-put-api-users-me-fullname-too-long]
+    Why:     it worked for 4 request(s) before, and GET /api/users/me, which worked earlier, now answers 401 too: ...
+    Done:    5 request(s) ran; examples are saved only for endpoints whose cases all ran (the others keep their earlier examples)
+    Not run: 16 case(s) on 3 endpoint(s):
+             GET /api/orders: 4 case(s)
+             ...
+    Fix:     Get a new user token (it came from login (auth.user)), then run:
+             postman-sync.sh -e local --retest "GET /api/orders" --retest "POST /api/orders" --retest "PUT /api/users/me"
+```
+
+`✖` = a step failed, `⚠` = something was skipped or fell back. For a stop of the whole run, "Done" names the steps
+that finished and how many writes reached Postman, "Not run" the steps that did not. The last line of every run is
+`Result: exit <code> - <summary>`.
 
 A POST that gets no clear answer is never resent blindly: postman-sync looks the object up by its exact name and
 adopts it, retries once if there is none, and stops if there are several.
@@ -236,9 +258,29 @@ completes with the Part 1 result.
 2. `auth.<role>` in the config; 3. a hidden prompt (`Paste user token:`, then `Paste admin token (Enter to skip):`),
 only in a terminal and only when there is something to test. A pasted `Bearer ` prefix is removed. Tokens stay in
 shell variables in memory: they are never written, logged, printed or put on a command line (curl gets them through
-a file descriptor). On an unexpected 401 during the run, the token is fetched once more from the same source (or
-asked again in a terminal); if that fails, testing stops and the report shows what ran. Without an admin token, the
-403 role cases and admin-only steps are skipped.
+a file descriptor). Before the requests, each token is checked once with a GET that needs only the token.
+
+**A token rejected during the run stops the tests (no refresh).** An unexpected 401 or 403 with a token is checked
+against the last GET that worked with it; if that is rejected too (or there is nothing to compare and the answer is
+401), no more requests are sent. Cleanup steps still run with the tokens that work; the message lists the cases not
+run by endpoint, what was left in the service, and the exact `--retest` command (exit 9). If the service stops
+answering (no answer and the health check fails), the tests stop the same way. Without an admin token, the cases that
+need it (admin-only endpoints per code, steps that need an ID only an admin-only endpoint creates, and an unexpected
+403 with the user token) are not run and listed (exit 9).
+
+**Headers the code requires.** The plan reports headers other than `Authorization` that the code checks (a filter,
+an interceptor or a required `@RequestHeader`) and the spec does not document: name, endpoint patterns, file and line,
+and the status for a missing or wrong value. The script gives Claude the places that read headers (file:line from
+`git grep`) and checks each answer: a valid name, a file of the project that mentions it, a line in it, and patterns
+that match operations. It is saved in `x-postman-sync.requiredHeaders`, and each of its endpoints gets a required
+header parameter `"{{internalSecret}}"` (camelCase of the name without `X-`) in the spec copy, so the Postman requests
+send it; every environment gets the variable as a secret with an empty shared value. The value comes from
+`PSYNC_HEADER_<NAME>` (upper case, `-` becomes `_`), else a hidden prompt in a terminal, else the cases that need it
+are not run (exit 9). It stays in memory, reaches curl through a file descriptor, is redacted everywhere and is never
+shown to Claude (the code guard also blocks files that hold it). The script adds a missing-header and a wrong-value
+case per endpoint. If the service rejects the value while the token works, the remaining cases of those endpoints are
+not run (exit 9). On later runs the header stays while its file still mentions it; when the code no longer does, it
+is removed from the requests (with a message).
 
 **Steps** (one upload and one sync per run, as before):
 
@@ -314,4 +356,6 @@ and 43 s; no change 0 calls, 11 s. The spec copy
 with all examples is about 170 KB.
 
 In the collection, Postman names each saved response after the response description (for example "Bad Request"),
-so several examples of one status share that name; Claude's name is the example summary in the spec.
+so several examples of one status share that name; Claude's name is the example summary in the spec. Tested
+(2026-12-18): the example key, `summary`, `description` and `x-postman-name` do not change the name, and a response
+renamed through the API gets its old name back at the next sync (the collection stays in-sync).

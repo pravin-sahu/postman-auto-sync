@@ -20,7 +20,12 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
   `--max-turns 12`, run in the project root, every tool call through the fail-closed code guard (PreToolUse hook,
   exit 2). Auth surprises are always possible bugs. The script gets the token, builds
   script cases, sends every request with curl, redacts, and merges paired examples into the spec copy before the
-  single upload. Tokens only in shell variables (curl reads them from a file descriptor). Exit 8 = possible bugs.
+  single upload. Tokens only in shell variables (curl reads them from a file descriptor). Exit 8 = possible bugs,
+  exit 9 = tests incomplete (9 wins). A token rejected mid-run stops testing (no refresh). Headers the code requires:
+  found by the plan, checked, saved in `x-postman-sync.requiredHeaders`, `{{var}}` parameter in the spec copy, value
+  from `PSYNC_HEADER_<NAME>` or a hidden prompt (memory only, never shown to Claude).
+- Messages: every failure or skip uses `msg_block` / `die` / `test_msg` (what, Why, Done, Not run, Fix with the exact
+  command); `result_line` prints `Result: exit N - ...` at the end of every run.
 - No extra files in the project: only `.postman-sync.json` (specId, collectionId, environment IDs). Decisions live in
   Postman's copy of the spec under `x-postman-sync` markers; that copy is the baseline for the next run.
 
@@ -36,7 +41,9 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 | Spec Hub | `find_spec`, `create_spec`, `resolve_collection`, `generate_collection`, `upload_spec`, `set_sync_options`, `sync_collection` |
 | Collection | `restore_returning` (before a sync: requests back into their tag folder, so IDs are kept), `find_stale`/`move_stale` ("Removed endpoints"), `build_collection_patch`, `setup_collection` |
 | Environments, end | `sync_environments`, `verify_sync`, `report` |
-| Tests: targets, tokens, HTTP | `run_tests` (in a subshell; writes `$TEST_DIR/summary.*`), `test_targets`, `is_local_url`, `test_token` (env → `auth` → hidden prompt), `test_login`/`test_client_credentials`/`test_command_token` (set `TOKOUT`), `test_refresh`, `test_http` (token via fd), `test_secrets` |
+| Tests: targets, tokens, HTTP | `run_tests` (in a subshell; writes `$TEST_DIR/summary.*`), `test_targets`, `is_local_url`, `test_token` (env → `auth` → hidden prompt), `test_login`/`test_client_credentials`/`test_command_token` (set `TOKOUT`), `test_http` (token and header values via fd), `test_secrets` |
+| Tests: stop and headers | `test_token_check`, `test_probe`, `test_stop`, `test_alive`; `test_header_hints`, `test_required_headers`, `test_header_values`, `test_header_cases`, `apply_required_headers`/`carry_required_headers` (jq `add_req_headers`, `strip_req_headers`, `pat_ops`, `hdr_var`) |
+| Messages | `msg_block`, `die` (Why/Fix hints), `stage`, `rerun_cmd`/`retest_cmd`, `result_line`; tests: `test_msg`, `test_skip`, `test_messages` (from the skip codes) |
 | Tests: code access | `CODE_GUARD` (the hook), `project_root`, `code_guard_setup`; `claude_call` with `CC_CODE=true`; `test_code_facts`, `test_apply_facts`, `surprise` (JQ_TEST) |
 | Tests: plan, run, review | `test_endpoints`, `test_batches`, `test_script_cases`, `test_plan_prepare`/`_ask`/`_validate`/`_steps`, `test_auto_setup`, `test_run_batch` (captures, 403→admin, 401→refresh), `test_auto_cleanup`, `test_record` (redacts), `test_review_*`, `test_verdicts` |
 | Tests: examples, report | `test_save_examples` (jq `put_example`, `clear_tool_examples`, `carry_hand_made`; `code_view` ignores them), `test_summary`, `test_report`; exit 8 at the end of `sync_run` |

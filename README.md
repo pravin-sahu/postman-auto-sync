@@ -74,7 +74,12 @@ Between steps 3 and 4, for new or changed endpoints (and `--retest`), on a local
 (`PSYNC_USER_TOKEN`, `auth.user` in the config, or a hidden prompt), build script cases (one invalid value each, no
 token, bad token), let Claude read the code and plan success, business-rule, 404 and 403 cases with setup and cleanup, check the plan,
 run it with curl, redact, let Claude review, and add the good answers as paired examples to the spec copy. They are
-uploaded and synced in the same single upload. Exit 8 = synced, but the tests found possible bugs. Details: GUIDE.md
+uploaded and synced in the same single upload. Exit 8 = synced, but the tests found possible bugs; exit 9 = synced,
+but some tests could not run (a token rejected during the run, the service stopped, a missing token or header value):
+the message says what was not run and gives the exact `--retest` command. Headers the code requires (for example
+`X-Internal-Secret` checked in a filter) are found from the code, sent as `{{internalSecret}}` in Postman and filled
+from `PSYNC_HEADER_X_INTERNAL_SECRET` in the tests. Every failure or skip prints what happened, Why, Done, Not run and
+Fix; the last line is always `Result: exit <code> - <summary>`. Details: GUIDE.md
 section 10.
 
 ```bash
@@ -135,6 +140,13 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
   possible bugs. Exit 8 says "look at these";
   it does not fail the sync.
 - **Only JSON request bodies** are tested; multipart and form bodies are not.
+- **No token refresh during a run:** a token rejected mid-run stops the tests (exit 9); run the printed `--retest`
+  command with a new token.
+- **Required headers are found by reading the code;** a header checked somewhere Claude does not look (for example in
+  a gateway in front of the service) is not known. A header stays in the requests while the file where it was found
+  still mentions it.
+- **Example names in Postman are the response description** ("Bad Request"): example keys, summaries, descriptions
+  and `x-postman-name` don't change them, and a rename in Postman is undone by the next sync.
 - **Examples added in the collection itself are reset** by "Sync example values"; add lasting examples in the spec
   (your code or the Spec Hub copy).
 - **A hand-made example added in the Spec Hub copy** of an endpoint that has not changed since postman-sync 3.1 makes
