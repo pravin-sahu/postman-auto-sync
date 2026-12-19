@@ -85,7 +85,15 @@ section 10.
 ```bash
 export PSYNC_USER_EMAIL=... PSYNC_USER_PASSWORD=...     # with "auth": {"user": {"type": "login", ...}} in the config
 /path/to/postman-sync.sh -e local                       # sync, then test what changed
+/path/to/postman-sync.sh -e local --plan-only           # only show Claude's test plan: nothing sent or written
 ```
+
+Verdicts are saved in Postman's copy of the spec: a possible bug stays reported (exit 8) on later runs until the
+endpoint changes or you `--retest` it: after fixing a bug in the code without a spec change, run
+`--retest "<METHOD /path>"` to clear it. Endpoints that call outside services (mail, SMS, push, payment, external HTTP,
+queues; found in the code) don't get their success cases run unless you add `--allow-side-effects`. JSON,
+`x-www-form-urlencoded` and `multipart/form-data` bodies are tested (file fields get a small generated file);
+binary answers (PDF, CSV, images, octet-stream) are saved as a short note, answers over 50 KB are marked truncated.
 
 ## Files
 
@@ -139,14 +147,22 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
 - **Possible bugs are Claude's judgement**, except auth surprises (access the code does not grant), which are always
   possible bugs. Exit 8 says "look at these";
   it does not fail the sync.
-- **Only JSON request bodies** are tested; multipart and form bodies are not.
+- **Request bodies:** JSON, `x-www-form-urlencoded` and `multipart/form-data` (file fields get a generated test file:
+  text, PNG or PDF by the field's content type). Other body types are not tested. Binary answers are saved as a note
+  (status, content type, size), not as the file; answers over 50 KB are kept truncated and marked.
+- **Outside calls are found by reading the code;** a call Claude misses runs. Success cases of the endpoints it finds
+  are skipped by default with a ⚠ warning (not exit 9); `--allow-side-effects` runs them, so use it only with test
+  doubles or sandboxes.
+- **A saved possible bug keeps exit 8** on every run until the endpoint changes or is re-tested: after fixing the bug
+  in the code without a spec change, run `--retest "<METHOD /path>"` to clear it.
 - **No token refresh during a run:** a token rejected mid-run stops the tests (exit 9); run the printed `--retest`
   command with a new token.
 - **Required headers are found by reading the code;** a header checked somewhere Claude does not look (for example in
   a gateway in front of the service) is not known. A header stays in the requests while the file where it was found
   still mentions it.
-- **Example names in Postman are the response description** ("Bad Request"): example keys, summaries, descriptions
-  and `x-postman-name` don't change them, and a rename in Postman is undone by the next sync.
+- **Example names in Postman show the status text** ("Bad Request", the response description): the example key,
+  `summary`, `description` and `x-postman-name` in the spec are ignored, and a rename through the Postman API is
+  undone by the next sync. Claude's example name is kept as the example summary in the spec.
 - **Examples added in the collection itself are reset** by "Sync example values"; add lasting examples in the spec
   (your code or the Spec Hub copy).
 - **A hand-made example added in the Spec Hub copy** of an endpoint that has not changed since postman-sync 3.1 makes

@@ -39,6 +39,8 @@ postman-sync.sh [options]
 | `--no-test` | Don't test; the sync still runs (section 10) |
 | `--retest "<METHOD /path>"` | Also test this endpoint when it did not change (repeatable), e.g. `--retest "POST /api/products"` |
 | `--retest-all` | Test every endpoint |
+| `--plan-only` | Show Claude's checked test plan (phase, endpoint, case, role, body keys, expected status, what would not run) and the code facts. No login, no test request, nothing saved, nothing written to Postman or the config (Part 1 decisions are worked out, as with `--ai-only`) |
+| `--allow-side-effects` | Also run the success cases of endpoints that call outside services (default: skipped, exit 9) |
 | `--recreate` | Ignore the saved IDs and create a new spec, collection and environments (the old ones stay) |
 | `--spec-only` | Fetch, check and print the spec as JSON (needs only the service) |
 | `-n, --dry-run` | Check the config and print the plan, including the test steps; no network calls, no Claude, no app requests |
@@ -184,7 +186,7 @@ $0.01; 250 endpoints, about $0.90 and 75 s.
 | 6 | Another postman-sync is running for this project |
 | 7 | Verification failed: an endpoint has no request, or Postman doesn't report the collection in-sync |
 | 8 | The sync succeeded, but the tests found possible bugs (listed under "Tests" in the summary) |
-| 9 | The sync succeeded, but some tests could not run: a token was rejected during the run, the service stopped, a token or header value is missing, the claude CLI is missing, or testing failed. The message lists what was not run, by endpoint, with the exact `--retest` command. 9 comes before 8: when tests are incomplete, the possible bugs of the cases that ran are listed too |
+| 9 | The sync succeeded, but some tests could not run: a token was rejected during the run, the service stopped, a token or header value is missing, the claude CLI is missing, a Claude budget cap was hit, or testing failed. Cases skipped on purpose (success cases of endpoints with outside calls, without `--allow-side-effects`) are a ⚠ warning only. The message lists what was not run, by endpoint, with the exact `--retest` command. 9 comes before 8: when tests are incomplete, the possible bugs of the cases that ran are listed too |
 
 Tests skipped on purpose (`--no-test`, `--no-ai`, `tests.enabled: false`, nothing changed, a non-local environment)
 are exit 0.
@@ -343,6 +345,28 @@ every sync, so they survive later syncs. Changed or `--retest` endpoints get fre
 theirs exactly. Examples you add by hand in the Spec Hub copy are kept (also when the endpoint changes, if the
 place still exists). Examples you add in the collection itself are reset by "Sync example values" (section 6).
 Above 8 MB the spec keeps only the first example per status, with a warning (Spec Hub's limit is 10 MB).
+
+**Saved verdicts:** each case's final verdict (verdict, status, expected, reason, name, date) is saved per operation in
+`x-postman-sync.verdicts` of the spec copy. Endpoints tested in full get new verdicts; the others keep theirs, and a
+changed endpoint starts without. Saved possible bugs are reported on every later run ("Possible bugs saved by
+earlier runs") and keep exit 8 until the endpoint changes or is tested again with `--retest`. With `--retest-all`, a
+case of an unchanged endpoint not named with `--retest` that answers the same status as before keeps its saved
+verdict, without asking Claude. Auth surprises are always possible bugs.
+After fixing a bug in the code without a spec change, the endpoint does not count as changed: run
+`--retest "<METHOD /path>"` to test it again and clear the saved possible bug.
+
+**Outside calls:** the plan lists endpoints whose success path calls a service outside this one (mail, SMS, push,
+payment, external HTTP or webhooks, message queues), with file and line; each is checked like the other code facts.
+Their success-path steps (expected 2xx) are not run by default: a ⚠ message lists them with the place in the code and
+the exact command with `--allow-side-effects`. This is on purpose, so it does not cause exit 9. Validation cases that
+fail before the outside call still run.
+
+**Bodies and answers:** JSON, `application/x-www-form-urlencoded` (encoded in memory) and `multipart/form-data`
+(fields through a curl config on a file descriptor; a file field, `"{{testFile}}"` in the plan or `format: binary` in
+the schema, gets a small generated file: text, PNG or PDF by the field's encoding). JSON, XML, text/plain and
+text/html answers are saved as they are; other content types (PDF, CSV, images, octet-stream, ...) are saved as a note
+with status, content type and size. Answers over 50 KB keep the first 50 KB, are marked truncated, and their example
+name ends in "(truncated)".
 
 **Report:** endpoints tested; cases (expected / learned / possible bugs / skipped); every possible bug on one line;
 examples saved; where each token came from (never the value); Claude calls, tokens, cost, time and turns for the

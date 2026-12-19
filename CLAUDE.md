@@ -7,7 +7,7 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 
 ## Design (fixed: ask the user before changing it)
 
-- One command: `postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<M /p>"] [--retest-all] [-c config] ...`
+- One command: `postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<M /p>"] [--retest-all] [--plan-only] [--allow-side-effects] [-c config] ...`
 - The script does all fixed work through the Postman REST API (curl + jq): checks, spec upload, collection
   generation/sync (Spec Hub), environments, verification, report.
 - Postman builds and updates the collection from the spec. Claude never builds requests.
@@ -24,6 +24,11 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
   exit 9 = tests incomplete (9 wins). A token rejected mid-run stops testing (no refresh). Headers the code requires:
   found by the plan, checked, saved in `x-postman-sync.requiredHeaders`, `{{var}}` parameter in the spec copy, value
   from `PSYNC_HEADER_<NAME>` or a hidden prompt (memory only, never shown to Claude).
+- Verdicts are saved per operation in `x-postman-sync.verdicts`; saved possible bugs keep exit 8 until the endpoint
+  changes or is re-tested (`--retest` after a code-only fix). Endpoints with outside calls (code facts) skip success
+  cases unless `--allow-side-effects`: a ⚠ warning, not exit 9.
+  JSON, form-urlencoded and multipart bodies; binary answers saved as a note; over 50 KB marked truncated.
+  `--plan-only` prints the checked plan: no login, no request, no write.
 - Messages: every failure or skip uses `msg_block` / `die` / `test_msg` (what, Why, Done, Not run, Fix with the exact
   command); `result_line` prints `Result: exit N - ...` at the end of every run.
 - No extra files in the project: only `.postman-sync.json` (specId, collectionId, environment IDs). Decisions live in
@@ -44,8 +49,9 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 | Tests: targets, tokens, HTTP | `run_tests` (in a subshell; writes `$TEST_DIR/summary.*`), `test_targets`, `is_local_url`, `test_token` (env → `auth` → hidden prompt), `test_login`/`test_client_credentials`/`test_command_token` (set `TOKOUT`), `test_http` (token and header values via fd), `test_secrets` |
 | Tests: stop and headers | `test_token_check`, `test_probe`, `test_stop`, `test_alive`; `test_header_hints`, `test_required_headers`, `test_header_values`, `test_header_cases`, `apply_required_headers`/`carry_required_headers` (jq `add_req_headers`, `strip_req_headers`, `pat_ops`, `hdr_var`) |
 | Messages | `msg_block`, `die` (Why/Fix hints), `stage`, `rerun_cmd`/`retest_cmd`, `result_line`; tests: `test_msg`, `test_skip`, `test_messages` (from the skip codes) |
+| Tests: verdicts, plan-only | `test_save_verdicts`, `test_reuse_prepare` (reuse.json), `saved_bugs`; `test_print_plan`; outside calls: `SIDE_EP` |
 | Tests: code access | `CODE_GUARD` (the hook), `project_root`, `code_guard_setup`; `claude_call` with `CC_CODE=true`; `test_code_facts`, `test_apply_facts`, `surprise` (JQ_TEST) |
-| Tests: plan, run, review | `test_endpoints`, `test_batches`, `test_script_cases`, `test_plan_prepare`/`_ask`/`_validate`/`_steps`, `test_auto_setup`, `test_run_batch` (captures, 403→admin, 401→refresh), `test_auto_cleanup`, `test_record` (redacts), `test_review_*`, `test_verdicts` |
+| Tests: plan, run, review | `test_endpoints`, `test_batches`, `test_script_cases`, `test_plan_prepare`/`_ask`/`_validate`/`_steps`, `test_auto_setup`, `test_run_batch` (captures, 403→admin, rejected token→stop), `test_auto_cleanup`, `test_record` (redacts), `test_review_*`, `test_verdicts` |
 | Tests: examples, report | `test_save_examples` (jq `put_example`, `clear_tool_examples`, `carry_hand_made`; `code_view` ignores them), `test_summary`, `test_report`; exit 8 at the end of `sync_run` |
 
 The jq helpers are in `JQ_LIB` and `JQ_TEST` (single-quoted: no apostrophes in their comments).

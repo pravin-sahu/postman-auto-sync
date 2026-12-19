@@ -133,6 +133,7 @@ retest_cmd() {
     local a=("$SELF" -e "$ENVIRONMENT") e
     [[ -n "$CONFIG_ARG" ]] && a+=(-c "$CONFIG_ARG")
     for e in "$@"; do a+=(--retest "$e"); done
+    [[ "$ALLOW_SIDE_EFFECTS" == "true" ]] && a+=(--allow-side-effects)
     shell_words "${a[@]}"
 }
 
@@ -210,6 +211,11 @@ Options:
       --retest "<METHOD /path>"
                          Also test this endpoint when it did not change (repeatable)
       --retest-all       Test every endpoint
+      --plan-only        Show Claude's test plan (endpoint, case, role, body, expected status);
+                         no test request is sent, nothing is saved or written to Postman
+      --allow-side-effects
+                         Also run the success cases of endpoints that call outside services
+                         (mail, SMS, push, payment, external HTTP, queues); skipped by default
       --spec-only        Fetch, check and print the spec as JSON (needs only the service)
   -n, --dry-run          Check the config and print what would be done (no network calls)
       --init             Create a .postman-sync.json template in this folder
@@ -249,7 +255,7 @@ Exit codes:
   3 setup (dependency, API key, config)   4 service or spec   5 Postman API
   6 another sync is running for this project   7 the result in Postman doesn't match the spec
   8 the sync succeeded, but the tests found possible bugs
-  9 the sync succeeded, but some tests could not run (token rejected, service stopped, missing
+  9 the sync succeeded, but some tests could not run (token rejected, service stopped, budget cap, missing
     token or header value): the message says what was not run and the exact --retest command
   Every failure or skip prints: what happened, Why, Done, Not run and Fix; the last line is
   always "Result: exit <code> - <summary>".
@@ -277,6 +283,8 @@ parse_args() {
                 [[ $# -ge 2 && "$2" =~ ^[A-Za-z]+[[:space:]]+/ ]] || usage_error "$1 needs an endpoint such as \"POST /api/products\""
                 RETEST+=("$2"); shift 2 ;;
             --retest-all) RETEST_ALL=true; shift ;;
+            --plan-only) PLAN_ONLY=true; shift ;;
+            --allow-side-effects) ALLOW_SIDE_EFFECTS=true; shift ;;
             --ai-only) AI_ONLY=true; shift ;;
             --recreate) RECREATE=true; shift ;;
             --spec-only) SPEC_ONLY=true; shift ;;
@@ -290,7 +298,10 @@ parse_args() {
         esac
     done
     [[ "$NO_AI" == "true" && "$AI_ONLY" == "true" ]] && usage_error "--no-ai and --ai-only can't be used together"
-    if [[ "$NO_TEST" == "true" && ( "$RETEST_ALL" == "true" || ${#RETEST[@]} -gt 0 ) ]]; then usage_error "--no-test can't be used with --retest or --retest-all"; fi
+    if [[ "$NO_TEST" == "true" && ( "$RETEST_ALL" == "true" || ${#RETEST[@]} -gt 0 || "$PLAN_ONLY" == "true" || "$ALLOW_SIDE_EFFECTS" == "true" ) ]]; then
+        usage_error "--no-test can't be used with --retest, --retest-all, --plan-only or --allow-side-effects"
+    fi
+    if [[ "$PLAN_ONLY" == "true" && ( "$NO_AI" == "true" || "$AI_ONLY" == "true" ) ]]; then usage_error "--plan-only can't be used with --no-ai or --ai-only"; fi
     [[ "$SPEC_ONLY" == "true" && "$DRY_RUN" == "true" ]] && usage_error "--spec-only and --dry-run can't be used together"
     [[ "$VERBOSE" == "true" && "$QUIET" == "true" ]] && QUIET=false
     return 0
@@ -1925,7 +1936,7 @@ ai_ops_finish() {
 # Part 2: testing new or changed endpoints against the local service, and saving the real responses as examples
 # in the spec copy. Claude plans and reviews only (JSON); the script makes every request itself.
 # ---------------------------------------------------------------------------
-NO_TEST=false; RETEST_ALL=false; RETEST=()
+NO_TEST=false; RETEST_ALL=false; RETEST=(); PLAN_ONLY=false; ALLOW_SIDE_EFFECTS=false
 TESTS_ENABLED=true; TEST_MAX_CASES=12; TEST_TIMEOUT=15
 TEST_SENSITIVE='["password","accessToken","refreshToken","token","secret"]'
 TEST_DIR=""; TEST_BASE=""; TEST_BUGS=0; TEST_SUMMARY=""
@@ -1950,7 +1961,9 @@ def first_type2: if (.type | type) == "array" then ([.type[] | select(. != "null
 # Endpoint details for planning and for the script cases (from the decided spec copy)
 def ep_info($S; $k; $p; $m; $loginKey; $registerKey):
   . as $op
-  | ((($op.requestBody.content // {}) | to_entries | map(select(.key | mt_json)) | first) // null) as $jb
+  | ((($op.requestBody.content // {}) | to_entries) as $mts
+     | (($mts | map(select(.key | mt_json)) | first) // ($mts | map(select(.key | test("x-www-form-urlencoded"))) | first)
+        // ($mts | map(select(.key | test("multipart/form-data"))) | first) // null)) as $jb
   | {key: $k, method: ($m | ascii_upcase), path: $p, summary: ($op.summary // ""), tag: ($op | op_tag),
      params: [range(0; (($op.parameters // []) | length)) as $i | $op.parameters[$i]
               | select(type == "object" and (has("$ref") | not) and (.in | IN("path", "query", "header")))
@@ -1959,7 +1972,10 @@ def ep_info($S; $k; $p; $m; $loginKey; $registerKey):
                  schema: ((.schema // {}) | resolve($S) | {type, format, enum, minimum, maximum} | with_entries(select(.value != null))),
                  example: ($op | base_example(["parameters", $i]))}],
      body: (if $jb == null then null else {mediaType: $jb.key, schema: ($jb.value.schema // {}),
-                                            example: ($op | base_example(["requestBody", "content", $jb.key]))} end),
+                                            example: ($op | base_example(["requestBody", "content", $jb.key])),
+                                            files: (if ($jb.key | test("multipart")) then [(($jb.value.schema // {}) | resolve($S) | .properties // {}) | to_entries[]
+                                                      | select((.value.format // "") == "binary" or (.value.type // "") == "file" or ((.value.items.format // "") == "binary"))
+                                                      | {name: .key, contentType: ($jb.value.encoding[.key].contentType // "text/plain")}] else [] end)} end),
      responses: (($op.responses // {}) | keys),
      captures: ($op["x-postman-sync"].captures // {}),
      public: ($k == $loginKey or $k == $registerKey or (($op.security // null) == [])),
@@ -2079,6 +2095,7 @@ declare -A TOKENS=() TOKSRC=() TOKFAIL=()
 declare -A REQ_HDRS=() HEADERS=() HDRSRC=() HDRFAIL=() HDR_BAD=()
 # during the run: accepted requests per role, the last GET that worked per role ("url|op key"), rejected roles
 declare -A WORKED=() PROBE=() REJECTED=()
+declare -A SIDE_EP=()   # endpoints that call outside services (code facts): "kind at file:line"
 TEST_STOP=false; SERVICE_DOWN=false; PROBE_RESULT=none
 CRED_EMAIL=""; CRED_PW=""; CLIENT_SECRETS=()
 
@@ -2200,17 +2217,37 @@ test_secrets() {
 # Sets H_STATUS H_CT H_LOC H_MS H_BODY (at most 50 KB) and H_RC (curl exit code). The token and the values of the
 # headers the code requires (REQ_HDRS of the op key) reach curl through a file descriptor, never the command line.
 H_STATUS=""; H_CT=""; H_LOC=""; H_MS=0; H_BODY=""; H_RC=0
+H_SIZE=0
 test_http() {
-    local method=$1 url=$2 headers=$3 auth=$4 body=$5 query=$6 ep=${7:-} hmode=${8:-} out meta args rc=0 sec="" hn val
+    local method=$1 url=$2 headers=$3 auth=$4 body=$5 query=$6 ep=${7:-} hmode=${8:-} media=${9:-} out meta args rc=0 sec="" hn val cfg=""
     [[ -n "$query" ]] && url="$url?$query"
-    H_STATUS="000"; H_CT=""; H_LOC=""; H_MS=0; H_BODY=""; H_RC=0
+    H_STATUS="000"; H_CT=""; H_LOC=""; H_MS=0; H_BODY=""; H_RC=0; H_SIZE=0
     if ! is_local_url "$url"; then H_BODY="(not sent: not a local URL)"; return 0; fi
     args=(-sS --max-time "$TEST_TIMEOUT" -X "$method" -H 'Accept: application/json, */*'
-          -w '\n#psync-meta#%{http_code}|%{content_type}|%{time_total}|%header{location}')
+          -w '\n#psync-meta#%{http_code}|%{content_type}|%{time_total}|%{size_download}|%header{location}')
     if [[ -n "$headers" ]]; then
         local h; while IFS= read -r h; do [[ -n "$h" ]] && args+=(-H "$h"); done < <(jq -r 'to_entries[] | "\(.key): \(.value)"' <<<"$headers")
     fi
-    [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary @-)
+    # the body: JSON (default), x-www-form-urlencoded (encoded in memory, sent on stdin) or multipart/form-data (the
+    # fields reach curl as a config through a file descriptor; file fields send the generated test file)
+    if [[ -n "$body" ]]; then
+        case $media in
+            *x-www-form-urlencoded*)
+                body=$(jq -r 'to_entries | map("\(.key | @uri)=\(.value | if type == "string" then . else tojson end | @uri)") | join("&")' <<<"$body")
+                args+=(-H 'Content-Type: application/x-www-form-urlencoded' --data-binary @-) ;;
+            *multipart/form-data*)
+                cfg=$(jq -r --arg dir "$TEST_DIR/files" --argjson files "$(jq -c --arg ep "$ep" '.[$ep].body.files // []' "$TEST_DIR/endpoints.json" 2>/dev/null || echo '[]')" '
+                    def q: gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("\n"; "\\n") | gsub("\r"; "\\r");
+                    to_entries[] | .key as $k | ([$files[] | select(.name == $k)] | first) as $f
+                    | if .value == "{{testFile}}" or $f != null then
+                        ($f.contentType // "text/plain") as $ct
+                        | (if ($ct | test("png")) then "test.png" elif ($ct | test("pdf")) then "test.pdf" elif ($ct | test("jpe?g")) then "test.jpg" else "postman-sync-test.txt" end) as $file
+                        | "form = \"" + ("\($k)=@\($dir)/\($file);type=\($ct)" | q) + "\""
+                      else "form-string = \"" + ("\($k)=\(.value | if type == "string" then . else tojson end)" | q) + "\"" end' <<<"$body")
+                body="" ;;
+            *) args+=(-H 'Content-Type: application/json' --data-binary @-) ;;
+        esac
+    fi
     [[ "$auth" == "invalid" ]] && args+=(-H 'Authorization: Bearer not-a-valid-token')
     if [[ "$auth" != "none" && "$auth" != "invalid" && -n "${TOKENS[$auth]:-}" ]]; then sec+="Authorization: Bearer ${TOKENS[$auth]}"$'\n'; fi
     if [[ -n "$ep" ]]; then
@@ -2219,15 +2256,18 @@ test_http() {
             [[ -n "$val" ]] && sec+="$hn: $val"$'\n'
         done
     fi
+    [[ -n "$cfg" ]] && args+=(--config <(printf '%s\n' "$cfg"))
+    # NUL bytes of binary answers are dropped (only the size and content type are kept for them)
     if [[ -n "$sec" ]]; then
-        out=$(printf '%s' "$body" | curl "${args[@]}" -H @<(printf '%s' "$sec") "$url" 2>/dev/null) || rc=$?
+        out=$(printf '%s' "$body" | curl "${args[@]}" -H @<(printf '%s' "$sec") "$url" 2>/dev/null | tr -d '\000') || rc=$?
     else
-        out=$(printf '%s' "$body" | curl "${args[@]}" "$url" 2>/dev/null) || rc=$?
+        out=$(printf '%s' "$body" | curl "${args[@]}" "$url" 2>/dev/null | tr -d '\000') || rc=$?
     fi
-    sec=""; val=""; H_RC=$rc
+    sec=""; val=""; cfg=""; H_RC=$rc
     if [[ "$out" == *'#psync-meta#'* ]]; then
         meta=${out##*'#psync-meta#'}; H_BODY=${out%$'\n#psync-meta#'*}
-        IFS='|' read -r H_STATUS H_CT H_MS H_LOC <<<"$meta"
+        IFS='|' read -r H_STATUS H_CT H_MS H_SIZE H_LOC <<<"$meta"
+        [[ "$H_SIZE" =~ ^[0-9]+$ ]] || H_SIZE=${#H_BODY}
         H_CT=${H_CT%%;*}
         H_MS=$(awk -v t="${H_MS:-0}" 'BEGIN { printf "%d", t * 1000 }')
     fi
@@ -2349,6 +2389,8 @@ The spec is still the contract: a 5xx is never an expected status. When the code
 - codeFacts.publicEndpoints: operation keys (from endpoints or otherEndpoints) that the code lets anyone call without a token; codeFacts.adminOnlyEndpoints: operation keys the code limits to an admin role. Each with endpoint, file (path relative to the current folder), line (the line of the rule) and rule (the short code text, e.g. "permitAll()" or "@PreAuthorize(\"hasRole('ADMIN')\")"). Only what the code shows; [] if nothing.
 - codeFacts.requiredHeaders: request headers other than Authorization that the code requires and the spec does not document (checked in a filter, an interceptor or a @RequestHeader without a default): header (the exact name), endpoints (the path patterns as written in the code, e.g. "/api/admin/**", optionally with a method first, or operation keys), file and line of the check, rule (the short code text) and status (what the code answers when the header is missing or wrong, e.g. 401). Never write the expected value, even if you see it. knownHeaders lists the ones found before. [] if none.
 - Never put these headers in steps: the script adds them with their real value, and adds its own missing-header and wrong-value cases.
+- Bodies: endpoints[].body.mediaType says how the body is sent. For application/x-www-form-urlencoded and multipart/form-data the body is a flat object of fields; in a multipart file field put "{{testFile}}" (the script sends a small generated file).
+- codeFacts.sideEffects: operation keys (from endpoints or otherEndpoints) whose success path calls a service outside this one: mail, SMS, push, payment, an external HTTP API or webhook, a message queue or topic (kind: mail, sms, push, payment, http, webhook, queue or other). Follow the call from the controller through the service; file and line of the outside call, call = the short code text. Not the database. [] if none. Plan these endpoints as usual: the script decides whether their success cases run.
 TXT
 
 read -r -d '' AI_SYSTEM_REVIEW <<'TXT' || true
@@ -2373,7 +2415,8 @@ TXT
 AI_SCHEMA_STEP='{"type":"object","additionalProperties":false,"required":["id","endpoint","auth","expect"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string","enum":["success","business","notfound","role","required","rule","auth"]},"endpoint":{"type":"string"},"auth":{"type":"string","enum":["user","admin","none","invalid"]},"pathParams":{"type":"object","additionalProperties":{"type":["string","integer"]}},"query":{"type":"object","additionalProperties":{"type":["string","integer","number","boolean"]}},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{},"expect":{"type":"integer"},"capture":{"type":"object","additionalProperties":{"type":"string"}},"dependsOn":{"type":"array","items":{"type":"string"}}}}'
 AI_SCHEMA_FACT='{"type":"object","additionalProperties":false,"required":["endpoint","file","line","rule"],"properties":{"endpoint":{"type":"string"},"file":{"type":"string"},"line":{"type":"integer"},"rule":{"type":"string"}}}'
 AI_SCHEMA_HDR='{"type":"object","additionalProperties":false,"required":["header","endpoints","file","line","rule","status"],"properties":{"header":{"type":"string"},"endpoints":{"type":"array","items":{"type":"string"}},"file":{"type":"string"},"line":{"type":"integer"},"rule":{"type":"string"},"status":{"type":"integer"}}}'
-AI_SCHEMA_PLAN='{"type":"object","additionalProperties":false,"required":["setup","cases","cleanup","codeFacts","warnings"],"properties":{"codeFacts":{"type":"object","additionalProperties":false,"required":["publicEndpoints","adminOnlyEndpoints","requiredHeaders"],"properties":{"publicEndpoints":{"type":"array","items":'"$AI_SCHEMA_FACT"'},"adminOnlyEndpoints":{"type":"array","items":'"$AI_SCHEMA_FACT"'},"requiredHeaders":{"type":"array","items":'"$AI_SCHEMA_HDR"'}}},"setup":{"type":"array","items":'"$AI_SCHEMA_STEP"'},"cases":{"type":"array","items":'"$AI_SCHEMA_STEP"'},"cleanup":{"type":"array","items":'"$AI_SCHEMA_STEP"'},"warnings":{"type":"array","items":{"type":"string"}}}}'
+AI_SCHEMA_SIDE='{"type":"object","additionalProperties":false,"required":["endpoint","kind","file","line","call"],"properties":{"endpoint":{"type":"string"},"kind":{"type":"string","enum":["mail","sms","push","payment","http","webhook","queue","other"]},"file":{"type":"string"},"line":{"type":"integer"},"call":{"type":"string"}}}'
+AI_SCHEMA_PLAN='{"type":"object","additionalProperties":false,"required":["setup","cases","cleanup","codeFacts","warnings"],"properties":{"codeFacts":{"type":"object","additionalProperties":false,"required":["publicEndpoints","adminOnlyEndpoints","requiredHeaders","sideEffects"],"properties":{"sideEffects":{"type":"array","items":'"$AI_SCHEMA_SIDE"'},"publicEndpoints":{"type":"array","items":'"$AI_SCHEMA_FACT"'},"adminOnlyEndpoints":{"type":"array","items":'"$AI_SCHEMA_FACT"'},"requiredHeaders":{"type":"array","items":'"$AI_SCHEMA_HDR"'}}},"setup":{"type":"array","items":'"$AI_SCHEMA_STEP"'},"cases":{"type":"array","items":'"$AI_SCHEMA_STEP"'},"cleanup":{"type":"array","items":'"$AI_SCHEMA_STEP"'},"warnings":{"type":"array","items":{"type":"string"}}}}'
 AI_SCHEMA_REVIEW='{"type":"object","additionalProperties":false,"required":["cases","warnings"],"properties":{"cases":{"type":"object","additionalProperties":{"type":"object","additionalProperties":false,"required":["verdict","reason","name"],"properties":{"verdict":{"type":"string","enum":["expected","learned","possible-bug","plan-error"]},"reason":{"type":"string"},"name":{"type":"string"}}}},"warnings":{"type":"array","items":{"type":"string"}}}}'
 
 # Endpoint details for all operations of the decided spec copy ($TEST_DIR/endpoints.json, keyed by "METHOD /path")
@@ -2431,7 +2474,7 @@ test_plan_prepare() {
                         | {key, summary, pathParams: [.params[] | select(.in == "path") | .name], body: (.body.example // null), captures, public}],
        schemas: ([$keys[] | $E[.].body.schema // empty] | closure($S) | map({key: ., value: $S[.]}) | from_entries),
        scriptCases: [$sc[0][] | {id, endpoint, auth, expect, name}],
-       scriptVariables: ([$sc[0][] | (.pathParams, .query, .body) | used_vars[]] | unique | map(select(. != "run" and (startswith("$") | not) and (IN("loginEmail", "loginPassword") | not)))),
+       scriptVariables: ([$sc[0][] | (.pathParams, .query, .body) | used_vars[]] | unique | map(select(. != "run" and (startswith("$") | not) and (IN("loginEmail", "loginPassword", "testFile") | not)))),
        knownHeaders: [($spec[0]["x-postman-sync"].requiredHeaders // [])[] | {header, endpoints: .patterns}],
        headerChecks: $hints,
        roles: $roles, maxCases: $max, runVariable: "{{run}}"}' > "$TEST_DIR/plan-$n.data.json"
@@ -2466,7 +2509,7 @@ test_plan_validate() {
                       then empty else "\($s.id): header \($h) is not a documented header parameter" end ),
                   ( if ($s.expect | type) != "number" or $s.expect < 100 or $s.expect > 599 then "\($s.id): expect must be an HTTP status" else empty end ),
                   ( if $ep.body == null and $s.body != null then "\($s.id): \($s.endpoint) has no request body; body must be null" else empty end ),
-                  ( ($s.capture // {}) | to_entries[] | if (.key | varname | not) or (.key | IN("run", "loginEmail", "loginPassword")) then "\($s.id): capture name \(.key) is not allowed"
+                  ( ($s.capture // {}) | to_entries[] | if (.key | varname | not) or (.key | IN("run", "loginEmail", "loginPassword", "testFile")) then "\($s.id): capture name \(.key) is not allowed"
                       elif (.key + "." + .value) | test("token|password|secret"; "i") then "\($s.id): do not capture tokens or passwords (\(.key))" else empty end ),
                   ( ($s | [(.pathParams, .query, .headers, .body) | strs[]] | map(select(test("://|^//|\\b(localhost|127\\.0\\.0\\.1)\\b"; "i")))) as $u
                     | if ($u | length) > 0 then "\($s.id): URLs or hosts are not allowed in a step" else empty end ),
@@ -2474,7 +2517,7 @@ test_plan_validate() {
                   # variables: only after an earlier step captured them
                   ( [$steps[0:$i][] | (.capture // {}) | keys[]] as $known
                     | ($s | [(.pathParams, .query, .headers, .body) | used_vars[]] | unique[])
-                    | select(. != "run" and (IN("loginEmail", "loginPassword") | not) and (startswith("$") | not))
+                    | select(. != "run" and (IN("loginEmail", "loginPassword", "testFile") | not) and (startswith("$") | not))
                     | select(. as $v | $known | index([$v]) | not)
                     | "\($s.id): variable {{\(.)}} is used before a step captures it" ),
                   # IDs for changes: only captured in this run by a create step (POST, not the login)
@@ -2505,7 +2548,7 @@ test_plan_validate() {
         fi
         lines=$(wc -l < "$PROJECT_ROOT/$file")
         if [[ ! "$line" =~ ^[0-9]+$ || "$line" -lt 1 || "$line" -gt $((lines + 1)) ]]; then echo "codeFacts: $ep: line $line is not in $file" >> "$TEST_DIR/plan-$n.errors.txt"; fi
-    done < <(jq -r '((.codeFacts.publicEndpoints // []) + (.codeFacts.adminOnlyEndpoints // []))[] | [.endpoint, .file, (.line | tostring)] | @tsv' "$TEST_DIR/plan-$n.answer.json" 2>/dev/null)
+    done < <(jq -r '((.codeFacts.publicEndpoints // []) + (.codeFacts.adminOnlyEndpoints // []) + (.codeFacts.sideEffects // []))[] | [.endpoint, .file, (.line | tostring)] | @tsv' "$TEST_DIR/plan-$n.answer.json" 2>/dev/null)
     return 0
 }
 
@@ -2516,6 +2559,7 @@ test_code_facts() {
         [[ "$(cat "${f%.answer.json}.source" 2>/dev/null)" == "claude" ]] && jq -c '.codeFacts // {}' "$f"
     done | jq -s '{public: ([.[].publicEndpoints // [] | .[]] | group_by(.endpoint) | map({key: .[0].endpoint, value: unique_by([.file, .line])}) | from_entries),
                    admin: ([.[].adminOnlyEndpoints // [] | .[]] | group_by(.endpoint) | map({key: .[0].endpoint, value: unique_by([.file, .line])}) | from_entries),
+                   sideEffects: ([.[].sideEffects // [] | .[]] | group_by(.endpoint) | map({key: .[0].endpoint, value: unique_by([.file, .line])}) | from_entries),
                    headers: $old[0].headers}' --slurpfile old "$TEST_DIR/codefacts.json" \
         > "$TEST_DIR/codefacts.json.new" && mv "$TEST_DIR/codefacts.json.new" "$TEST_DIR/codefacts.json"
 }
@@ -2580,7 +2624,7 @@ test_auto_setup() {
       | . as $p
       | ([.setup[] | .capture | keys[]] | unique) as $have
       | ([(.setup + .cases)[] | (.pathParams, .query, .body) | used_vars[]] | unique
-         | map(select(. != "run" and (startswith("$") | not) and (IN("loginEmail", "loginPassword") | not)))
+         | map(select(. != "run" and (startswith("$") | not) and (IN("loginEmail", "loginPassword", "testFile") | not)))
          | map(select(. as $v | $have | index([$v]) | not))) as $need
       | reduce $need[] as $v (.;
           ([$E[] | select((.key | test("^POST ")) and .key != $login and (.captures | has($v)) and .body.example != null
@@ -2740,11 +2784,15 @@ test_run_batch() {
         while IFS= read -r dep; do if [[ -n "$dep" && -n "${failed[$dep]:-}" ]]; then bad=$dep; fi; done < <(jq -r '.dependsOn[]?' <<<"$step")
         if [[ -n "$bad" ]]; then
             # a setup step that could not run for a token or a header passes that reason on
-            local dcode=setup; case ${failed[$bad]} in no-token:*|header-*|stop) dcode=${failed[$bad]} ;; esac
+            local dcode=setup; case ${failed[$bad]} in no-token:*|header-*|stop|side-effect) dcode=${failed[$bad]} ;; esac
             failed[$id]=$dcode; test_record "$step" skipped "not run: setup step $bad $( [[ $dcode == setup ]] && echo failed || echo "could not run")" "" "$dcode"; continue
         fi
         if [[ "$auth" == "user" || "$auth" == "admin" ]] && [[ -z "${TOKENS[$auth]:-}" ]]; then
             failed[$id]="no-token:$auth"; test_record "$step" skipped "not run: no $auth token" "" "no-token:$auth"; continue
+        fi
+        # outside services (mail, payment, ...): success-path steps are not run unless --allow-side-effects
+        if [[ "$ALLOW_SIDE_EFFECTS" != "true" && -n "${SIDE_EP[$ep]:-}" && -z "$hmode" && "$expect" =~ ^2 ]]; then
+            failed[$id]=side-effect; test_record "$step" skipped "not run: $ep calls an outside service (${SIDE_EP[$ep]})" "" side-effect; continue
         fi
         # headers the code requires: a value is needed (except for the header a missing/wrong-header case is about)
         local hcode=""
@@ -2758,7 +2806,7 @@ test_run_batch() {
         fi
         # variables: captured values, the run tag, dynamic values and (in memory only) the login credentials
         # (the login credentials stay placeholders here and are filled in only for sending)
-        vars=$(jq -s '.[0] + .[1] + {loginEmail: "{{loginEmail}}", loginPassword: "{{loginPassword}}"}' "$varsfile" <(test_dyn_vars "$i"))
+        vars=$(jq -s '.[0] + .[1] + {loginEmail: "{{loginEmail}}", loginPassword: "{{loginPassword}}", testFile: "{{testFile}}"}' "$varsfile" <(test_dyn_vars "$i"))
         local filled
         filled=$(jq -c --argjson v "$vars" "$JQ_TEST"'{pathParams, query, headers, body} | subst($v) | . + {missing: missing_vars}' <<<"$step")
         miss=$(jq -r '.missing | join(", ")' <<<"$filled")
@@ -2782,7 +2830,8 @@ test_run_batch() {
         if jq -e '.body != null' <<<"$filled" >/dev/null; then
             body=$(jq -c --rawfile e <(printf '%s' "$CRED_EMAIL") --rawfile p <(printf '%s' "$CRED_PW") "$JQ_TEST"'.body | subst({loginEmail: $e, loginPassword: $p})' <<<"$filled")
         fi
-        test_http "$method" "$url" "$headers" "$auth" "$body" "$query" "$ep" "$hmode"
+        local media; media=$(jq -r --arg ep "$ep" '.[$ep].body.mediaType // "application/json"' "$TEST_DIR/endpoints.json")
+        test_http "$method" "$url" "$headers" "$auth" "$body" "$query" "$ep" "$hmode" "$media"
         # no answer: if the health check fails too, the service stopped: no more requests
         if [[ "$H_STATUS" == "000" && "$H_BODY" != "(not sent"* ]]; then
             if ! test_alive; then sleep 2; fi
@@ -2816,7 +2865,7 @@ test_run_batch() {
                 body=""; failed[$id]="no-token:admin"
                 test_record "$step" skipped "not run: needs the admin token (the user token got 403)" "" "no-token:admin"; continue
             fi
-            test_http "$method" "$url" "$headers" admin "$body" "$query" "$ep"
+            test_http "$method" "$url" "$headers" admin "$body" "$query" "$ep" "" "$media"
             if [[ "$H_STATUS" != "403" && "$H_STATUS" != "401" ]]; then
                 admin_ep[$ep]=1; auth=admin
                 step=$(jq -c '. + {auth: "admin", note: "the user token got 403; sent again with the admin token"}' <<<"$step")
@@ -2892,7 +2941,7 @@ test_record() {   # test_record <step json> <ran|skipped> <why> <filled step jso
     local step=$1 state=$2 why=$3 filled=$4 code=${5:-other}
     [[ -n "$filled" ]] || filled='{}'
     jq -nc --argjson st "$step" --argjson f "$filled" --arg state "$state" --arg why "$why" --arg code "$code" --arg status "$H_STATUS" --arg ct "$H_CT" \
-          --arg loc "$H_LOC" --argjson ms "${H_MS:-0}" --argjson sens "$TEST_SENSITIVE" \
+          --arg loc "$H_LOC" --argjson ms "${H_MS:-0}" --argjson sens "$TEST_SENSITIVE" --argjson size "${H_SIZE:-0}" \
           --rawfile sec <(test_secrets) --rawfile b <(if [[ "$state" == "ran" ]]; then printf '%s' "$H_BODY"; fi) "$JQ_LIB$JQ_TEST"'
         ($sec | split("\n") | map(select(length > 0))) as $sec
         | def red: redact($sec; $sens);
@@ -2900,7 +2949,14 @@ test_record() {   # test_record <step json> <ran|skipped> <why> <filled step jso
         + (if $state == "ran" then
              {status: ($status | tonumber), contentType: $ct, location: ($loc | redact_str($sec)), ms: $ms,
               sent: ($f | del(.missing) | red),
-              response: (($b | try fromjson catch null) as $j | if $j != null then {json: ($j | red)} elif ($b | length) > 0 then {text: ($b | redact_str($sec))} else {} end)}
+              response: (($size > 51200) as $trunc
+                | (if $ct == "" or ($ct | test("json|xml|^text/(plain|html)$"; "i")) then
+                     (($b | try fromjson catch null) as $j
+                      | if $j != null and ($trunc | not) then {json: ($j | red)}
+                        elif ($b | length) > 0 then {text: (($b | redact_str($sec)) + (if $trunc then "\n... [truncated: \($size) bytes, the first 50 KB are kept]" else "" end))}
+                        else {} end)
+                   else {text: "(\($ct) response, \($size) bytes: the content is not saved)", binary: true} end)
+                + (if $trunc then {truncated: true, size: $size} else {} end))}
            else {} end)' >> "$TEST_DIR/run-$STEP_BATCH.jsonl"
 }
 
@@ -2913,10 +2969,11 @@ test_review_prepare() {
                   elif type == "array" then (.[0:3] | map(trim)) + (if length > 3 then ["... \(length - 3) more"] else [] end)
                   elif type == "string" then .[0:200] else . end;
       {cases: [.[] | select(.phase == "case" and .state == "ran")
+               | select(. as $c | ($R[0][$c.endpoint][$c.id] // null) as $r | ($r != null and $r.status == $c.status) | not)
                | {id, endpoint, summary: $E[.endpoint].summary, kind, auth, documented: $E[.endpoint].responses, sent: (.sent | trim),
                   expected: .expect, actual: .status, contentType, body: ((.response.json // .response.text // null) | trim)}],
        codeFacts: ($F[0] | {publicEndpoints: (.public | map_values(map({file, line, rule}))), adminOnlyEndpoints: (.admin | map_values(map({file, line, rule})))})}' \
-        --slurpfile F "$TEST_DIR/codefacts.json" "$TEST_DIR/run-$n.jsonl" > "$TEST_DIR/review-$n.data.json"
+        --slurpfile F "$TEST_DIR/codefacts.json" --slurpfile R "$TEST_DIR/reuse.json" "$TEST_DIR/run-$n.jsonl" > "$TEST_DIR/review-$n.data.json"
     ai_prompt "$TEST_DIR/review-$n.data.json" "$TEST_DIR/review-$n.prompt.txt"
 }
 
@@ -2972,11 +3029,12 @@ test_review_ask() {
 test_verdicts() {
     local n=$1 src
     src=$(cat "$TEST_DIR/review-$n.source" 2>/dev/null || echo fallback)
-    jq -s --arg src "$src" --slurpfile a "$TEST_DIR/review-$n.answer.json" '
+    jq -s --arg src "$src" --slurpfile a "$TEST_DIR/review-$n.answer.json" --slurpfile R "$TEST_DIR/reuse.json" '
       ($a[0].cases // {}) as $A
       | map(select(.phase == "case"))
-      | map(. as $c
+      | map(. as $c | ($R[0][$c.endpoint][$c.id] // null) as $r
             | if .state != "ran" then . + {verdict: "skipped"}
+              elif $r != null and $r.status == .status then . + {verdict: $r.verdict, reason: $r.reason, exampleName: $r.name, reused: $r.date}
               elif $src == "claude" and $A[.id] != null then . + {verdict: $A[.id].verdict, reason: $A[.id].reason, exampleName: $A[.id].name}
               elif .status == .expect then . + {verdict: "expected", reason: "", exampleName: ((if (.name // "") != "" and ((.name | tostring) | startswith(($c.status | tostring))) then .name else "\(.status) - \(.id)" end) | .[0:60])}
               elif .status >= 500 then . + {verdict: "possible-bug", reason: "HTTP \(.status) (not reviewed)"}
@@ -3021,11 +3079,12 @@ test_save_examples() {   # test_save_examples <in spec> <out spec> <reduce: true
               ([$op | ex_paths[] | .[-1]] | unique) as $taken
               | ($c.id | slug) as $k0
               | (first(($k0, ($k0 + "-" + (range(2; 50) | tostring))) | select(. as $x | $taken | index([$x]) | not))) as $key
-              | ($c.exampleName // "\($c.status) - \($c.id)" | .[0:60]) as $name
+              | ($c.exampleName // "\($c.status) - \($c.id)" | if $c.response.truncated then .[0:48] + " (truncated)" else .[0:60] end) as $name
               | (["paths", $p, $m]) as $at
               # request body
               | (if $ep.body != null and $c.sent.body != null then
-                   (saved_value($c.body; $c.sent.body) | req_vars($c.endpoint == $login) | red_req) as $rb
+                   (saved_value($c.body; $c.sent.body) | req_vars($c.endpoint == $login) | red_req
+                    | walk(if . == "{{testFile}}" then "postman-sync-test.txt" else . end)) as $rb
                    | setpath($at; getpath($at) | put_example(["requestBody", "content", $ep.body.mediaType]; $key; $name; $rb; true))
                  else . end)
               # path and query parameters that the case set
@@ -3044,6 +3103,59 @@ test_save_examples() {   # test_save_examples <in spec> <out spec> <reduce: true
                  else . end)
               | setpath($at; getpath($at) | put_example(["responses", $st, "content", $ct]; $key; $name; ($c.response.json // $c.response.text); true))
             end)' "$in" > "$out"
+}
+
+# --plan-only: the checked plan as it would run (nothing is sent, saved or written)
+test_print_plan() {
+    log_step "Test plan (--plan-only: no test request is sent, nothing is saved or written to Postman)"
+    local b src
+    for b in $(seq 1 "$(grep -c . "$TEST_DIR/batches.txt")"); do
+        src=$(cat "$TEST_DIR/plan-$b.source" 2>/dev/null || echo fallback)
+        printf '  Batch %s (plan: %s)\n' "$b" "$( [[ $src == claude ]] && echo "Claude, checked" || echo "fixed fallback: script cases and one success case")" >&2
+        jq -r --slurpfile F "$TEST_DIR/codefacts.json" --argjson allow "$ALLOW_SIDE_EFFECTS" --argjson admin "$( [[ -n "${TOKENS[admin]:-}" ]] && echo true || echo false)" '
+          def pad($n): tostring | if length >= $n then .[0:$n] else . + (" " * ($n - length)) end;
+          def bsum: if . == null then "-" elif type == "object" then "{" + (keys_unsorted | join(", ")) + "}" | (if length > 44 then .[0:41] + "...}" else . end)
+                    elif type == "array" then "[\(length) item(s)]" else tostring | .[0:44] end;
+          (.setup + .cases + .cleanup)[]
+          | "    \(.phase | pad(7)) \(.endpoint | pad(38)) \(.id | pad(40)) \(.auth | pad(7)) \(.body | bsum | pad(44)) -> \(.expect)"
+            + (if .headerMode != null then "  (" + (.headerMode | sub("^omit:"; "without ") | sub("^wrong:"; "wrong ")) + ")" else "" end)
+            + (if ($allow | not) and ($F[0].sideEffects[.endpoint] != null) and ((.expect | tostring) | startswith("2")) and .headerMode == null then "  (not run: outside service)" else "" end)
+            + (if .auth == "admin" and ($admin | not) then "  (not run: no admin token)" else "" end)' "$TEST_DIR/plan-$b.steps.json" >&2
+    done
+    jq -r '
+      def lines($t): (.[$t] // {}) | to_entries[] | .key as $k | .value[] | "      \($k): \(.file):\(.line)  \(.rule // ((.kind // "") + " " + (.call // "")))";
+      "  Code facts:", "    Public endpoints:", lines("public"), "    Admin-only endpoints:", lines("admin"), "    Outside calls:", lines("sideEffects"),
+      "    Required headers:", ((.headers // [])[] | "      \(.header): \(.file):\(.line) -> {{\(.variable)}} on \(.endpoints | length) endpoint(s)")' "$TEST_DIR/codefacts.json" >&2
+    printf '  Claude plan: %s\n' "$(test_usage plan)" >&2
+    printf '%s\n' "plan shown (--plan-only): $(jq -s 'map(.cases | length) | add' "$TEST_DIR"/plan-*.steps.json) case(s), nothing sent" > "$TEST_DIR/summary.txt"
+}
+
+# ---- saved verdicts: x-postman-sync.verdicts per operation {caseId: {verdict, status, expect, reason, name, date}} ----
+# Endpoints tested in full this run get their new verdicts; the others keep theirs (unchanged operations are carried
+# over whole; a changed operation starts without verdicts).
+test_save_verdicts() {
+    jq --slurpfile V "$TEST_DIR/verdicts.json" --slurpfile T "$TEST_DIR/tested.json" --arg d "$(date +%F)" '
+      reduce $T[0][] as $k (.; ($k | split(" ")) as [$m0, $p] | ($m0 | ascii_downcase) as $m
+        | if .paths[$p][$m] == null then . else
+            .paths[$p][$m]["x-postman-sync"].verdicts = ([$V[0][] | select(.endpoint == $k and .state == "ran" and .phase == "case")
+              | {key: .id, value: {verdict, status, expect, reason: ((.reason // "") | .[0:200]), name: (.exampleName // .name // ""), date: $d}}] | from_entries)
+          end)' "$SPEC_UPLOAD" > "$SPEC_UPLOAD.tmp" && mv "$SPEC_UPLOAD.tmp" "$SPEC_UPLOAD"
+}
+# Saved verdicts that a case run again only through --retest-all may reuse (same case, same status): the endpoint is
+# unchanged and not named with --retest. $TEST_DIR/reuse.json: {key: {caseId: verdict}}
+test_reuse_prepare() {
+    local named; named=$(printf '%s\n' "${RETEST[@]+"${RETEST[@]}"}" | jq -R 'select(length > 0) | capture("^\\s*(?<m>[A-Za-z]+)\\s+(?<p>/\\S*)\\s*$") // {m: "?", p: .} | "\(.m | ascii_upcase) \(.p)"' | jq -s .)
+    jq --slurpfile st "$RUN_DIR/status.json" --slurpfile T "$TEST_DIR/targets.json" --argjson named "$named" "$JQ_LIB"'
+      [ops[] | .key as $k | select(($T[0].targets | index([$k])) != null and $st[0].status[$k] == "unchanged" and ($named | index([$k])) == null)
+       | select((.op["x-postman-sync"].verdicts // {}) != {}) | {key: $k, value: .op["x-postman-sync"].verdicts}] | from_entries' \
+        "$SPEC_UPLOAD" > "$TEST_DIR/reuse.json"
+}
+# Possible bugs saved by earlier runs on endpoints not tested in full this run (they count for exit 8)
+saved_bugs() {   # saved_bugs <tested.json or ""> -> JSON lines {endpoint, id, ...}
+    jq -c --slurpfile T "${1:-/dev/null}" "$JQ_LIB"'(($T[0]? // []) ) as $T
+      | ops[] | .key as $k | select(($T | index([$k])) == null)
+      | (.op["x-postman-sync"].verdicts // {}) | to_entries[] | select(.value.verdict == "possible-bug")
+      | {endpoint: $k, id: .key} + .value' "$SPEC_UPLOAD" 2>/dev/null || true
 }
 
 # ---- the whole testing step (runs in a subshell: what the summary needs is written to $TEST_DIR) ----
@@ -3112,7 +3224,7 @@ test_required_headers() {
         done < <(jq -c '(.codeFacts.requiredHeaders // [])[]' "$f")
     done
     # a variable name must not clash with the variables postman-sync sets
-    merged=$(jq -c 'map(if .variable | IN("baseUrl", "bearerToken", "loginEmail", "loginPassword", "run") then .variable += "Header" else . end)' <<<"$merged")
+    merged=$(jq -c 'map(if .variable | IN("baseUrl", "bearerToken", "loginEmail", "loginPassword", "run", "testFile") then .variable += "Header" else . end)' <<<"$merged")
     [[ "$merged" == "[]" ]] && return 0
     apply_required_headers "$merged"
     jq --slurpfile spec "$SPEC_UPLOAD" '.headers = ($spec[0]["x-postman-sync"].requiredHeaders // [])' "$TEST_DIR/codefacts.json" > "$TEST_DIR/codefacts.tmp" \
@@ -3184,7 +3296,9 @@ test_messages() {
                  | group_by(.endpoint) | .[] | "\(.[0].endpoint): \(length) case(s)"' "$v")
         nc=$(jq --arg c "$code" '[.[] | select(.state == "skipped" and .phase == "case" and (.skipCode // "other") == $c)] | length' "$v")
         eps=$(jq -r --arg c "$code" '[.[] | select(.state == "skipped" and .phase == "case" and (.skipCode // "other") == $c) | .endpoint] | unique[]' "$v")
-        ne=$(grep -c . <<<"$eps"); cmd=$(test_retest <<<"$eps"); total=$((total + nc))
+        ne=$(grep -c . <<<"$eps"); cmd=$(test_retest <<<"$eps")
+        # skipped on purpose (outside calls without --allow-side-effects): a warning, not "tests incomplete"
+        [[ "$code" == "side-effect" ]] || total=$((total + nc))
         case $code in
             stop)
                 if jq -e '.kind == "token"' "$TEST_DIR/stop.json" >/dev/null 2>&1; then
@@ -3223,6 +3337,11 @@ test_messages() {
                         "requests with the value from ${HDRSRC[$hn]:-?} got the status the code answers for a wrong value ($fact), while the token still works" \
                         "$done" "$nc case(s) on $ne endpoint(s):"$'\n'"$list" "Check the value, export $var=<right value>, then run:"$'\n'"$cmd"
                 fi ;;
+            side-effect)
+                test_msg "⚠" "$nc success case(s) were not run: their endpoints call outside services" \
+                    "$(jq -r --argjson e "$(jq -R . <<<"$eps" | jq -s .)" '.sideEffects | to_entries[] | select(.key as $k | $e | index([$k])) | "\(.key): " + (.value | map("\(.kind) at \(.file):\(.line) (\(.call | .[0:60]))") | join(", "))' "$TEST_DIR/codefacts.json")" \
+                    "$done; validation cases that fail before the outside call ran" "$nc case(s) on $ne endpoint(s):"$'\n'"$list" \
+                    "If these calls go to test doubles or sandboxes on this machine, run:"$'\n'"$cmd --allow-side-effects" ;;
             *)
                 test_msg "⚠" "$nc case(s) were not run" \
                     "$(jq -r --arg c "$code" '[.[] | select(.state == "skipped" and (.skipCode // "other") == $c) | .why] | unique | .[:3] | join("; ")' "$v")" \
@@ -3231,6 +3350,8 @@ test_messages() {
         esac
     done < <(jq -r '[.[] | select(.state == "skipped" and .phase == "case") | .skipCode // "other"] | unique[]' "$v")
     [[ $total -gt 0 ]] && echo "$total" > "$TEST_DIR/incomplete"
+    # a Claude budget cap (plan or review fell back) is a real problem too
+    if compgen -G "$RUN_DIR/ai/*.budget" >/dev/null && [[ ! -s "$TEST_DIR/incomplete" ]]; then echo budget > "$TEST_DIR/incomplete"; fi
     return 0
 }
 
@@ -3267,15 +3388,21 @@ run_tests() {
         return 0
     fi
     TEST_BASE="$BASE_URL$SERVER_PATH"; TEST_BASE=${TEST_BASE%/}
-    if ! is_local_url "$TEST_BASE"; then
+    if [[ "$PLAN_ONLY" != "true" ]] && ! is_local_url "$TEST_BASE"; then
         test_skip "skipped: environment \"$ENVIRONMENT\" is not on this machine" "⚠" "Tests skipped: environment \"$ENVIRONMENT\" is not on this machine ($BASE_URL)" \
             "tests only run against localhost, 127.0.0.1 or ::1, never against a shared server" \
             "To test, start the service locally and run the same command with a local environment (-e <local env>):" false
         return 0
     fi
     test_credentials
+    if [[ "$PLAN_ONLY" == "true" ]]; then
+        # no login and no request: the roles come from the config (a marker, never sent anywhere)
+        TOKENS[user]="psync-plan-only-no-token"; TOKSRC[user]="not needed (--plan-only)"
+        if [[ -n "${PSYNC_ADMIN_TOKEN:-}" ]] || jq -e '.auth.admin != null' "$CONFIG_FILE" >/dev/null; then
+            TOKENS[admin]="psync-plan-only-no-token"; TOKSRC[admin]="not needed (--plan-only)"
+        fi
     # tokens: user is needed; admin is optional
-    if ! test_token user; then
+    elif ! test_token user; then
         test_skip "not run: no user token" "⚠" "Tests not run: no user token" "${TOKFAIL[user]}" \
             "export PSYNC_USER_TOKEN=<token> (or set auth.user in the config, or run in a terminal to be asked), then run:" true
         return 0
@@ -3287,7 +3414,14 @@ run_tests() {
     ai_settings
     mkdir -p "$RUN_DIR/ai"; [[ -f "$RUN_DIR/ai/mcp.json" ]] || echo '{"mcpServers":{}}' > "$RUN_DIR/ai/mcp.json"
     code_guard_setup
-    echo '{"public":{},"admin":{},"headers":[]}' > "$TEST_DIR/codefacts.json"
+    # small test files for multipart file fields (generated here, never from the project)
+    mkdir -p "$TEST_DIR/files"
+    printf 'postman-sync test file\n' > "$TEST_DIR/files/postman-sync-test.txt"
+    printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' > "$TEST_DIR/files/test.png"
+    printf '%%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%%%EOF\n' > "$TEST_DIR/files/test.pdf"
+    cp "$TEST_DIR/files/test.png" "$TEST_DIR/files/test.jpg"
+    echo '{"public":{},"admin":{},"headers":[],"sideEffects":{}}' > "$TEST_DIR/codefacts.json"
+    test_reuse_prepare
     jq --slurpfile spec "$SPEC_UPLOAD" '.headers = ($spec[0]["x-postman-sync"].requiredHeaders // [])' "$TEST_DIR/codefacts.json" > "$TEST_DIR/codefacts.tmp" \
         && mv "$TEST_DIR/codefacts.tmp" "$TEST_DIR/codefacts.json"
     test_endpoints
@@ -3311,8 +3445,11 @@ run_tests() {
     for p in "${running[@]}"; do wait "$p" || true; done
     TEST_PLAN_WALL=$((SECONDS - t0))
     test_code_facts
+    local se_k se_v
+    while IFS=$'\t' read -r se_k se_v; do [[ -n "$se_k" ]] && SIDE_EP[$se_k]=$se_v; done \
+        < <(jq -r '.sideEffects // {} | to_entries[] | [.key, (.value | map("\(.kind) at \(.file):\(.line)") | join(", "))] | @tsv' "$TEST_DIR/codefacts.json")
     test_required_headers
-    test_header_values
+    [[ "$PLAN_ONLY" == "true" ]] || test_header_values
     for ((b = 1; b <= nb; b++)); do
         keys=$(sed -n "${b}p" "$TEST_DIR/batches.txt")
         test_plan_steps "$b" "$keys" "$(cat "$TEST_DIR/plan-$b.source" 2>/dev/null || echo fallback)"
@@ -3322,6 +3459,7 @@ run_tests() {
         cat "$TEST_DIR/plan-$b.warn" >> "$TEST_DIR/warnings.txt" 2>/dev/null || true
         cat "$TEST_DIR/plan-$b.msg" >> "$TEST_DIR/messages.txt" 2>/dev/null || true
     done
+    if [[ "$PLAN_ONLY" == "true" ]]; then test_print_plan; return 0; fi
     # run: one batch after the other, each step in order
     log_info "Tests: running $(jq -s 'map(.setup + .cases + .cleanup | length) | add' "$TEST_DIR"/plan-*.steps.json) request(s) against $TEST_BASE"
     t0=$SECONDS
@@ -3367,6 +3505,7 @@ run_tests() {
         fi
     fi
     jq -e '.openapi or .swagger' "$TEST_DIR/spec.tested.json" >/dev/null && cp "$TEST_DIR/spec.tested.json" "$SPEC_UPLOAD"
+    test_save_verdicts
     test_summary
 }
 
@@ -3412,6 +3551,10 @@ test_usage() {   # test_usage plan|review: the Claude calls of that kind
 test_report() {
     [[ -n "$TEST_DIR" && -s "$TEST_DIR/summary.txt" ]] || return 0
     printf '  Tests: %s\n' "$(cat "$TEST_DIR/summary.txt")" >&2
+    if [[ -s "$TEST_DIR/saved-bugs.jsonl" ]]; then
+        printf '    Possible bugs saved by earlier runs (endpoint not tested again; fix it, then use --retest):\n' >&2
+        jq -r '"    POSSIBLE BUG (\(.date)): \(.endpoint) [\(.id)]: expected \(.expect), got \(.status) - \(.reason)"' "$TEST_DIR/saved-bugs.jsonl" >&2
+    fi
     if [[ ! -f "$TEST_DIR/summary.json" ]]; then
         if [[ -s "$TEST_DIR/warnings.txt" ]]; then sed 's/^/    - /' "$TEST_DIR/warnings.txt" >&2; fi
         if [[ -s "$TEST_DIR/messages.txt" ]]; then echo >&2; cat "$TEST_DIR/messages.txt" >&2; fi
@@ -3423,7 +3566,8 @@ test_report() {
     if [[ -f "$TEST_DIR/codefacts.json" ]]; then
         jq -r '
           def lines($t): if (.[$t] | length) == 0 then "      (none found)" else (.[$t] | to_entries[] | .key as $k | .value[] | "      \($k): \(.file):\(.line)  \(.rule)") end;
-          "    Public endpoints (per code):", lines("public"), "    Admin-only endpoints (per code):", lines("admin")' "$TEST_DIR/codefacts.json" >&2
+          "    Public endpoints (per code):", lines("public"), "    Admin-only endpoints (per code):", lines("admin"),
+          (if (.sideEffects // {}) != {} then "    Outside calls (per code):", (.sideEffects | to_entries[] | .key as $k | .value[] | "      \($k): \(.kind) at \(.file):\(.line)  \(.call)") else empty end)' "$TEST_DIR/codefacts.json" >&2
     fi
     jq -r '.headers // [] | if length == 0 then empty else "    Required headers (per code; the value is never shown):", (.[] | "      \(.header): \(.file):\(.line)  \(.rule) -> {{\(.variable)}} on \(.endpoints | length) endpoint(s), missing or wrong = \(.status)") end' \
         "$TEST_DIR/codefacts.json" >&2 2>/dev/null || true
@@ -4000,7 +4144,7 @@ sync_run() {
     COLLECTION_PATCHED=false
     SPEC_CHANGED=false
     load_api_key
-    [[ "$AI_ONLY" == "true" ]] || acquire_lock
+    [[ "$AI_ONLY" == "true" || "$PLAN_ONLY" == "true" ]] || acquire_lock
     stage 1
     check_service_health
     fetch_spec
@@ -4028,6 +4172,13 @@ sync_run() {
         RESULT_TEXT="decisions printed; nothing was written to Postman or the config"
         return 0
     fi
+    if [[ "$PLAN_ONLY" == "true" ]]; then
+        stage 5
+        TEST_DIR="$RUN_DIR/tests"; mkdir -p "$TEST_DIR"
+        ( run_tests ) || log_warn "Planning stopped with an error (run with -v)"
+        RESULT_TEXT="--plan-only: $(head -1 "$TEST_DIR/summary.txt" 2>/dev/null || echo "no plan"); nothing was written to Postman or the config"
+        return 0
+    fi
 
     # Part 2: test the new or changed endpoints and save the real responses as examples in the spec copy.
     # In a subshell: if testing fails in any way, the sync goes on with the Part 1 copy.
@@ -4046,6 +4197,8 @@ sync_run() {
     fi
     TEST_BUGS=$(cat "$TEST_DIR/bugs" 2>/dev/null || echo 0)
     TEST_INCOMPLETE=$(cat "$TEST_DIR/incomplete" 2>/dev/null || echo 0)
+    saved_bugs "$TEST_DIR/tested.json" > "$TEST_DIR/saved-bugs.jsonl"
+    SAVED_BUGS=$(grep -c . "$TEST_DIR/saved-bugs.jsonl" || true)
 
     stage 6
     if [[ -z "$SPEC_ID" ]]; then
@@ -4100,14 +4253,15 @@ sync_run() {
     fi
     local tests; tests=$(head -1 "$TEST_DIR/summary.txt" 2>/dev/null || echo "not run")
     RESULT_TEXT="$synced; tests: $tests"
+    if [[ "${SAVED_BUGS:-0}" -gt 0 ]]; then RESULT_TEXT="$RESULT_TEXT; $SAVED_BUGS possible bug(s) saved by earlier runs"; fi
     # incomplete tests come first (the list of possible bugs is incomplete too); then possible bugs
     if [[ "${TEST_INCOMPLETE:-0}" != "0" ]]; then
         RESULT_TEXT="$RESULT_TEXT; tests incomplete (see the messages above)"
         if [[ "${TEST_BUGS:-0}" -gt 0 ]]; then RESULT_TEXT="$RESULT_TEXT; $TEST_BUGS possible bug(s) in the cases that ran"; fi
         exit "$EXIT_INCOMPLETE"
     fi
-    if [[ "${TEST_BUGS:-0}" -gt 0 ]]; then
-        RESULT_TEXT="$RESULT_TEXT; $TEST_BUGS possible bug(s)"
+    if [[ "${TEST_BUGS:-0}" -gt 0 || "${SAVED_BUGS:-0}" -gt 0 ]]; then
+        [[ "${TEST_BUGS:-0}" -gt 0 ]] && RESULT_TEXT="$RESULT_TEXT; $TEST_BUGS possible bug(s)"
         exit "$EXIT_BUGS"
     fi
 }
