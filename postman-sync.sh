@@ -2770,7 +2770,7 @@ test_plan_ask() {   # one batch: ask, check, ask once more with the problems, el
         total1=$(jq '[(.setup // []), (.cases // []), (.cleanup // [])] | add | length' "$TEST_DIR/plan-$n.answer.json")
         [[ $((total0 - total1 - nd)) -gt 0 ]] && echo "and $((total0 - total1 - nd)) step(s) that depended on them" >> "$TEST_DIR/plan-$n.dropped.txt"
         nd=$((total0 - total1))
-        msg_block "⚠" "Test plan $n: $nd step(s) of Claude's plan were dropped; the rest runs" \
+        [[ $nd -gt 0 ]] && msg_block "⚠" "Test plan $n: $nd step(s) of Claude's plan were dropped; the rest runs" \
             "they broke a rule after the retry (for example an ID that no step of this run creates)" \
             "the valid part of Claude's plan runs, with its code facts; the script cases cover every endpoint" \
             "$(sed 's/^/- /' "$TEST_DIR/plan-$n.dropped.txt" | head -n 12)" \
@@ -3731,8 +3731,10 @@ test_summary() {
     printf '%s\n' "$TEST_SUMMARY" > "$TEST_DIR/summary.txt"
     test_token_lines > "$TEST_DIR/tokens.txt"
     log_info "Tests: $TEST_SUMMARY"
-    local nm; nm=$(grep -cE '^(\x1b\[[0-9;]*m)?(✖|⚠) ' "$TEST_DIR/messages.txt" 2>/dev/null || true)
-    [[ "${nm:-0}" -gt 0 ]] && log_warn "Tests: $nm message(s) about cases that did not run or fell back: see the summary"
+    # (colour codes removed first: grep -E does not know \x1b)
+    local nm; nm=$( { sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$TEST_DIR/messages.txt" 2>/dev/null || true; } | grep -cE '^(✖|⚠) ' || true)
+    if [[ "${nm:-0}" -gt 0 ]]; then log_warn "Tests: $nm message(s) about cases that did not run or fell back: see the summary"; fi
+    return 0
 }
 
 test_token_lines() {   # where each token came from (never the value)
