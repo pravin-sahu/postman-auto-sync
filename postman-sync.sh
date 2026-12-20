@@ -3387,7 +3387,8 @@ run_tests() {
             "Claude plans and reviews the tests" "Install Claude Code (https://claude.com/claude-code) and log in, then run:" true
         return 0
     fi
-    TEST_BASE="$BASE_URL$SERVER_PATH"; TEST_BASE=${TEST_BASE%/}
+    # the server base path is added only when the environment's baseUrl does not already end with it
+    TEST_BASE=$(jq -rn --arg b "$BASE_URL" --arg p "$SERVER_PATH" "$JQ_LIB"'$b | with_base($p)'); TEST_BASE=${TEST_BASE%/}
     if [[ "$PLAN_ONLY" != "true" ]] && ! is_local_url "$TEST_BASE"; then
         test_skip "skipped: environment \"$ENVIRONMENT\" is not on this machine" "⚠" "Tests skipped: environment \"$ENVIRONMENT\" is not on this machine ($BASE_URL)" \
             "tests only run against localhost, 127.0.0.1 or ::1, never against a shared server" \
