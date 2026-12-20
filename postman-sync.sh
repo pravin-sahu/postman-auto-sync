@@ -3463,7 +3463,7 @@ run_tests() {
             "export PSYNC_USER_TOKEN=<token> (or set auth.user in the config, or run in a terminal to be asked), then run:" true
         return 0
     fi
-    test_token admin || true
+    [[ "$PLAN_ONLY" == "true" ]] || test_token admin || true      # --plan-only needs no token and asks for none
     test_token_lines > "$TEST_DIR/tokens.txt"
     log_info "Tests: $nt endpoint(s); user token from ${TOKSRC[user]}; admin token: ${TOKSRC[admin]:-none (${TOKFAIL[admin]:-not configured}; cases that need it are not run)}"
     TEST_RUN_TAG="r$(date +%s | tail -c 6)$((RANDOM % 90 + 10))"
