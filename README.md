@@ -95,6 +95,16 @@ queues; found in the code) don't get their success cases run unless you add `--a
 `x-www-form-urlencoded` and `multipart/form-data` bodies are tested (file fields get a small generated file);
 binary answers (PDF, CSV, images, octet-stream) are saved as a short note, answers over 50 KB are marked truncated.
 
+## Test profile (optional)
+
+Real services have more than a user and an admin: roles like patient or practitioner, secret headers, IDs from other
+services, outside calls that may or may not really send something locally. `postman-sync --discover` lets Claude read
+the codebase once and proposes these facts with evidence (file and line); the script checks each one, you answer the
+open questions (how to get each role's token, what each outside call does on your machine, which IDs come from
+outside), and the profile is saved in `.postman-sync.json`. Later runs use it as fixed facts, so results stay the same
+from run to run. `--review` answers new questions; `--discover --changed` re-checks only facts whose files changed.
+Without a profile nothing changes. Details: GUIDE.md section 11.
+
 ## Files
 
 | File | Purpose |
@@ -156,6 +166,8 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
 - **When Claude's plan breaks a rule** after the retry, only the broken steps (for example a step on an ID that no
   endpoint of the spec creates) are dropped. If no usable plan is left, the fallback skips the success cases of
   POST, PUT, PATCH and DELETE, because without the code facts it is unknown whether they send mail, push or payments.
+- **The test profile is only as good as its review:** Claude proposes the facts and the script checks that the code
+  at the given line exists, not that Claude read it right. Check the roles and rules once in the review.
 - **A saved possible bug keeps exit 8** on every run until the endpoint changes or is re-tested: after fixing the bug
   in the code without a spec change, run `--retest "<METHOD /path>"` to clear it. If the behaviour is fine (for
   example a public health check), add it to `tests.accepted` in the config; the summary prints the line to paste.

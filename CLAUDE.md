@@ -7,7 +7,8 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 
 ## Design (fixed: ask the user before changing it)
 
-- One command: `postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<M /p>"] [--retest-all] [--plan-only] [--allow-side-effects] [-c config] ...`
+- One command: `postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<M /p>"] [--retest-all] [--plan-only] [--allow-side-effects] [-c config] ...`;
+  modes without a sync: `--discover [--changed]`, `--review` (test profile).
 - The script does all fixed work through the Postman REST API (curl + jq): checks, spec upload, collection
   generation/sync (Spec Hub), environments, verification, report.
 - Postman builds and updates the collection from the spec. Claude never builds requests.
@@ -34,6 +35,11 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
   sections (`row`, `section`) with ✔ ~ ✓ ✖ ○ ! counts; long text shortened unless `-v`.
   JSON, form-urlencoded and multipart bodies; binary answers saved as a note; over 50 KB marked truncated.
   `--plan-only` prints the checked plan: no login, no request, no write.
+- Test profile (optional, `"profile"` in the config; nothing changes without it): project facts with evidence found
+  once (`discover_run`: two Claude passes with the code guard, script checks, `profile_review`), then fixed facts in
+  runs (`profile_load`, `profile_apply_steps`, plan validation rejects contradictions); facts Claude finds for
+  endpoints the profile lacks are checked and added (`profile_take_plan_facts`); project-level news is a question.
+  Roles: `ROLES`/`ROLE_SET`/`is_role` (without a profile exactly user and admin); token sources via `AUTH_FILE`.
 - Messages: every failure or skip uses `msg_block` / `die` / `test_msg` (what, Why, Done, Not run, Fix with the exact
   command); in the test summary `show_messages` prints ✖ in full and ⚠ as headline + Fix (all in full with `-v`);
   `result_line` prints `Result: exit N - ...` at the end of every run.
@@ -55,6 +61,7 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
 | Tests: targets, tokens, HTTP | `run_tests` (in a subshell; writes `$TEST_DIR/summary.*`), `test_targets`, `is_local_url`, `test_token` (env → `auth` → hidden prompt), `test_login`/`test_client_credentials`/`test_command_token` (set `TOKOUT`), `test_http` (token and header values via fd), `test_secrets` |
 | Tests: stop and headers | `test_token_check`, `test_probe`, `test_stop`, `test_alive`; `test_header_hints`, `test_required_headers`, `test_header_values`, `test_header_cases`, `apply_required_headers`/`carry_required_headers` (jq `add_req_headers`, `strip_req_headers`, `pat_ops`, `hdr_var`) |
 | Messages | `msg_block`, `die` (Why/Fix hints), `stage`, `rerun_cmd`/`retest_cmd`, `result_line`; tests: `test_msg`, `test_skip`, `test_messages` (from the skip codes) |
+| Test profile | `profile_present`, `profile_load`, `profile_codefacts`, `profile_tokens`, `profile_plan_data`, `profile_take_plan_facts`, `profile_question`, `profile_apply_steps`, `profile_save_run`; discovery: `discover_run`, `disc_flatten`, `profile_flatten`, `disc_verify`, `disc_build`, `profile_sources`, `profile_review` (`PROFILE_ADD_JQ`), `review_run` |
 | Tests: verdicts, plan-only | `test_save_verdicts`, `test_reuse_prepare` (reuse.json), `saved_bugs`; `test_print_plan`; outside calls: `SIDE_EP` |
 | Tests: code access | `CODE_GUARD` (the hook), `project_root`, `code_guard_setup`; `claude_call` with `CC_CODE=true`; `test_code_facts`, `test_apply_facts`, `surprise` (JQ_TEST) |
 | Tests: plan, run, review | `test_endpoints`, `test_batches`, `test_script_cases`, `test_plan_prepare`/`_ask`/`_validate`/`_steps`, `test_auto_setup`, `test_run_batch` (captures, 403→admin, rejected token→stop), `test_auto_cleanup`, `test_record` (redacts), `test_review_*`, `test_verdicts` |

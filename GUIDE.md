@@ -406,3 +406,53 @@ In the collection, Postman names each saved response after the response descript
 so several examples of one status share that name; Claude's name is the example summary in the spec. Tested
 (2026-12-18): the example key, `summary`, `description` and `x-postman-name` do not change the name, and a response
 renamed through the API gets its old name back at the next sync (the collection stays in-sync).
+
+## 11. Test profile (optional)
+
+Without a profile, every run finds the project facts again (roles user/admin, public endpoints, headers, outside
+calls) and the answers can differ between runs. A **test profile** stores them once, checked by the script and
+confirmed by a person, under `"profile"` in `.postman-sync.json` (committed; only variable or command names, never a
+value). Without a `"profile"` everything behaves as described in section 10.
+
+```bash
+postman-sync --discover            # Claude reads the codebase once, the script checks every fact, you answer the questions
+postman-sync --review              # answer open questions later, accept or edit the profile
+postman-sync --discover --changed  # re-check only the facts whose source files changed (shows what changed)
+```
+
+**What it holds** (every fact has evidence `file:line` that the script checks; a fact it cannot check, or one Claude
+doubts in its second pass, becomes a question instead):
+
+| Key | Content |
+|---|---|
+| `roles` | Each role (e.g. `patient`, `practitioner`, `admin`) with `token`: `{}` = `PSYNC_<ROLE>_TOKEN`, else `auth.<role>` of the config, else ask; or `{"type": "login", "emailEnv": ..., "passwordEnv": ...}`, or `{"type": "command", "command": ...}` |
+| `endpointRoles` | Per endpoint: `allow` and `deny` roles |
+| `public` | Endpoints that need no token |
+| `headers` | Required headers: `env` (the variable with the value), `postmanVar`, `endpoints` (patterns), `status` |
+| `fixtures` | IDs from other services: `env` (variable with the ID, default `PSYNC_FIXTURE_<NAME>`), `modify` (false: read requests only) |
+| `outsideCalls` | Services the endpoints call: `kind`, `endpoints`, `local`: `unknown`, `sends`, `caught`, `outbox`, `stub`, `sandbox` or `no-worker` |
+| `accepted` | Like `tests.accepted` |
+| `questions` | Open questions; the endpoints they name wait (their cases are not run, exit 9) |
+| `sources` | Content hash of every file a fact comes from |
+
+**--discover:** two Claude calls with read-only code access (Read, Grep, Glob, the code guard; up to
+`ai.discoverMaxTurns` turns, default 40, and `ai.discoverBudgetUsd` per call, default 3): the first finds the facts,
+the second re-checks each one against the code. The script checks evidence, endpoints, role names, header names and
+patterns. Then the review: how each role gets its token (never the token itself), what each outside call does
+locally, how each fixture is provided, and every open question; then save (or edit first in `$EDITOR`). Without a
+terminal the profile is saved with its open questions. Tokens, cost and time are reported. Example: the demo API (19
+endpoints) took 43 s and $0.20; a 57-endpoint service 175 s and $0.85.
+
+**Runs with a profile:** roles, tokens, headers, public endpoints, allow/deny, fixtures, the outside-call policy and
+accepted behaviour come from the profile; Claude no longer finds them again, and the script rejects plan cases that
+contradict it (a denied role expecting success, a role outside `allow`, no token on a non-public endpoint). The
+script adds a 403 case for each denied role and a "needs the <role> token" case when no allowed role has a token. For
+endpoints the profile lacks, Claude still reads their code: their facts are checked and added automatically (listed
+under "Profile" in the summary); a new role, header, outside service or outside ID becomes a question. When a file
+a fact comes from has changed, the summary says so; the old fact stays until `--discover --changed` re-checks it.
+
+**Fixtures:** the IDs come from shell variables, in memory only; read requests may use them, changes only with
+`modify: true`. A missing variable: those cases are not run, and the message names the variable (exit 9).
+
+**Outside calls:** `sends` or `unknown`: success cases are skipped (warning, not exit 9); `caught`, `outbox`, `stub`,
+`sandbox`, `no-worker`: they run and their answers are saved. `--allow-side-effects` still runs everything.
