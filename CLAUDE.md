@@ -28,11 +28,15 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
   changes or is re-tested (`--retest` after a code-only fix). Endpoints with outside calls (code facts) skip success
   cases unless `--allow-side-effects`: a ⚠ warning, not exit 9. An invalid plan after the retry is pruned
   (`test_plan_prune`: broken steps and their dependants dropped); a fallback plan (no code facts) skips the success
-  cases of POST/PUT/PATCH/DELETE the same way.
+  cases of POST/PUT/PATCH/DELETE the same way. Cases that need an ID no operation creates: skip code `no-creator`
+  (⚠, not exit 9). `tests.accepted` in the config turns matching possible bugs into `accepted` (also saved ones).
+- Output: a slow spinner (`spin_start`/`spin_text`/`spin_stop`, terminal only) during long steps; the summary is
+  sections (`row`, `section`) with ✔ ~ ✓ ✖ ○ ! counts; long text shortened unless `-v`.
   JSON, form-urlencoded and multipart bodies; binary answers saved as a note; over 50 KB marked truncated.
   `--plan-only` prints the checked plan: no login, no request, no write.
 - Messages: every failure or skip uses `msg_block` / `die` / `test_msg` (what, Why, Done, Not run, Fix with the exact
-  command); `result_line` prints `Result: exit N - ...` at the end of every run.
+  command); in the test summary `show_messages` prints ✖ in full and ⚠ as headline + Fix (all in full with `-v`);
+  `result_line` prints `Result: exit N - ...` at the end of every run.
 - No extra files in the project: only `.postman-sync.json` (specId, collectionId, environment IDs). Decisions live in
   Postman's copy of the spec under `x-postman-sync` markers; that copy is the baseline for the next run.
 

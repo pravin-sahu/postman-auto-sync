@@ -37,7 +37,8 @@
       "refreshToken",
       "token",
       "secret"
-    ]
+    ],
+    "accepted": []
   },
   "environments": {
     "local": {

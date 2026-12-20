@@ -78,15 +78,44 @@ OPERATION_COUNT=0
 # ---------------------------------------------------------------------------
 if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; BLUE=$'\033[0;34m'
-    CYAN=$'\033[0;36m'; BOLD=$'\033[1m'; NC=$'\033[0m'
+    CYAN=$'\033[0;36m'; BOLD=$'\033[1m'; DIM=$'\033[2m'; NC=$'\033[0m'
 else
-    RED=""; GREEN=""; YELLOW=""; BLUE=""; CYAN=""; BOLD=""; NC=""
+    RED=""; GREEN=""; YELLOW=""; BLUE=""; CYAN=""; BOLD=""; DIM=""; NC=""
 fi
 
-log_info()    { [[ "$QUIET" == "true" ]] || printf '%s[INFO]%s %s\n' "$BLUE" "$NC" "$*" >&2; }
-log_success() { [[ "$QUIET" == "true" ]] || printf '%s[OK]%s %s\n' "$GREEN" "$NC" "$*" >&2; }
-log_warn()    { printf '%s[WARN]%s %s\n' "$YELLOW" "$NC" "$*" >&2; }
-log_error()   { printf '%s[ERROR]%s %s\n' "$RED" "$NC" "$*" >&2; }
+# ---- spinner: a slow spinner with what is happening and the seconds so far, only in a terminal (never in logs) ----
+SPIN_PID=""; SPIN_FILE=""; SPIN_OWNER=""
+spin_start() {   # spin_start <text>
+    [[ -t 2 && "$QUIET" != "true" && -z "${PSYNC_NO_SPINNER:-}" ]] || return 0
+    spin_stop
+    SPIN_FILE="${RUN_DIR:-${TMPDIR:-/tmp}}/spinner.txt"
+    printf '%s' "$1" > "$SPIN_FILE" 2>/dev/null || return 0
+    ( trap - ERR EXIT INT TERM; set +e +u
+      frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏); i=0; t0=$SECONDS
+      while :; do
+          printf '\r\033[K%s%s%s %s %s%ss%s' "$CYAN" "${frames[i % 10]}" "$NC" "$(cat "$SPIN_FILE" 2>/dev/null)" "$DIM" "$((SECONDS - t0))" "$NC" >&2
+          i=$((i + 1)); sleep 0.1
+      done ) &
+    SPIN_PID=$!; SPIN_OWNER=$BASHPID
+}
+spin_text() { [[ -n "$SPIN_PID" && -n "$SPIN_FILE" ]] && printf '%s' "$1" > "$SPIN_FILE" 2>/dev/null; return 0; }
+spin_stop() {
+    [[ -n "$SPIN_PID" ]] || return 0
+    # only the shell that started the spinner stops it (parallel Claude calls inherit SPIN_PID and write to files)
+    [[ "$BASHPID" == "$SPIN_OWNER" ]] || return 0
+    local p=$SPIN_PID
+    SPIN_PID=""                                   # first, so an exit handler never stops it twice
+    kill "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true                 # the stopped spinner ends with 143: never a reason to stop the run
+    printf '\r\033[K' >&2
+    return 0
+}
+spin_clear() { [[ -n "$SPIN_PID" && -t 2 ]] && printf '\r\033[K' >&2; return 0; }
+
+log_info()    { [[ "$QUIET" == "true" ]] || { spin_clear; printf '%s[INFO]%s %s\n' "$BLUE" "$NC" "$*" >&2; }; }
+log_success() { [[ "$QUIET" == "true" ]] || { spin_clear; printf '%s[OK]%s %s\n' "$GREEN" "$NC" "$*" >&2; }; }
+log_warn()    { spin_clear; printf '%s[WARN]%s %s\n' "$YELLOW" "$NC" "$*" >&2; }
+log_error()   { spin_clear; printf '%s[ERROR]%s %s\n' "$RED" "$NC" "$*" >&2; }
 log_verbose() { [[ "$VERBOSE" != "true" ]] || printf '%s[DEBUG]%s %s\n' "$CYAN" "$NC" "$*" >&2; }
 log_step()    { [[ "$QUIET" == "true" ]] || printf '\n%s==>%s %s%s%s\n' "$GREEN" "$NC" "$BOLD" "$*" "$NC" >&2; }
 log_dry()     { printf '%s[DRY-RUN]%s %s\n' "$CYAN" "$NC" "$*" >&2; }
@@ -96,6 +125,7 @@ log_dry()     { printf '%s[DRY-RUN]%s %s\n' "$CYAN" "$NC" "$*" >&2; }
 MSG_COUNT=0
 msg_block() {
     local icon=$1 what=$2 color=$YELLOW label part i=0
+    spin_stop
     [[ "$icon" == "✖" ]] && color=$RED
     MSG_COUNT=$((MSG_COUNT + 1))
     printf '%s%s %s%s\n' "$color" "$icon" "$what" "$NC" >&2
@@ -127,10 +157,14 @@ shell_words() {
     done
     printf '%s' "${out# }"
 }
-rerun_cmd() { shell_words "$SELF" "${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}"; }
+self_cmd() {   # the shortest way to call this script: its name if the PATH finds this very file
+    local n; n=$(basename "$SELF")
+    if [[ "$(command -v "$n" 2>/dev/null)" == "$SELF" ]]; then printf '%s' "$n"; else printf '%s' "$SELF"; fi
+}
+rerun_cmd() { shell_words "$(self_cmd)" "${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}"; }
 # retest_cmd <endpoint>...: the command that tests exactly these endpoints again (-e and -c as in this run)
 retest_cmd() {
-    local a=("$SELF" -e "$ENVIRONMENT") e
+    local a=("$(self_cmd)" -e "$ENVIRONMENT") e
     [[ -n "$CONFIG_ARG" ]] && a+=(-c "$CONFIG_ARG")
     for e in "$@"; do a+=(--retest "$e"); done
     [[ "$ALLOW_SIDE_EFFECTS" == "true" ]] && a+=(--allow-side-effects)
@@ -151,6 +185,7 @@ die() {
 
 on_unexpected_error() {
     local rc=$1 line=$2 cmd=$3
+    [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]] && printf 'line %s (exit %s): %s\n' "$line" "$rc" "$(printf '%s' "$cmd" | tr '\n' ' ' | cut -c1-200)" >> "$RUN_DIR/last-error.txt"
     msg_block "✖" "Unexpected error (exit $rc) at line $line: $cmd" "a bug in postman-sync, or an answer it did not expect" \
         "$(stage_done_text)" "$(stage_left_text)" "Run again with -v and report the output: $(rerun_cmd) -v"
     RESULT_TEXT="unexpected error at ${STAGES[$STAGE]:-the end}"
@@ -171,7 +206,7 @@ result_line() {
     [[ $rc -eq 0 || $rc -eq 8 || $rc -eq 9 ]] || color=$RED
     printf '%sResult: exit %s - %s%s\n' "$color" "$rc" "$text" "$NC" >&2
 }
-on_exit() { local rc=$?; result_line "$rc"; cleanup; }
+on_exit() { local rc=$?; spin_stop; result_line "$rc"; cleanup; }
 
 kill_tree() {   # kill_tree <pid>: the process and everything it started (parallel Claude calls)
     local c
@@ -447,7 +482,13 @@ validate_config() {
               (if $t.enabled != null and ($t.enabled | type) != "boolean" then "tests.enabled must be true or false." else empty end),
               (if $t.maxCasesPerEndpoint != null and (($t.maxCasesPerEndpoint | type) != "number" or $t.maxCasesPerEndpoint < 1 or $t.maxCasesPerEndpoint > 50 or ($t.maxCasesPerEndpoint | floor) != $t.maxCasesPerEndpoint) then "tests.maxCasesPerEndpoint must be a whole number from 1 to 50." else empty end),
               (if $t.timeoutSeconds != null and (($t.timeoutSeconds | type) != "number" or $t.timeoutSeconds < 1 or $t.timeoutSeconds > 300) then "tests.timeoutSeconds must be a number from 1 to 300." else empty end),
-              (if $t.sensitiveFields != null and (($t.sensitiveFields | type) != "array" or any($t.sensitiveFields[]; type != "string")) then "tests.sensitiveFields must be a list of field names." else empty end)
+              (if $t.sensitiveFields != null and (($t.sensitiveFields | type) != "array" or any($t.sensitiveFields[]; type != "string")) then "tests.sensitiveFields must be a list of field names." else empty end),
+              (if $t.accepted != null and (($t.accepted | type) != "array"
+                   or any($t.accepted[]; type != "object" or ((.endpoint // null) | type) != "string" or ((.endpoint | test("^[A-Z]+ /")) | not)
+                          or ((.case // null) == null and (.status // null) == null)
+                          or ((.case // null) != null and (.case | type) != "string") or ((.status // null) != null and (.status | type) != "number")
+                          or ((.reason // "") | type) != "string"))
+               then "tests.accepted must be a list of {\"endpoint\": \"GET /health\", \"case\": \"<case id>\" or \"status\": 200, \"reason\": \"...\"}." else empty end)
             end ),
         ( g(["openapi","endpoint"]) as $o
           | if $o == null then empty
@@ -785,11 +826,12 @@ pm_fail() {
 pm_wait_task() {
     local what=$1 path=$2 timeout=${3:-$PM_TASK_TIMEOUT}
     local start=$SECONDS interval=1 status detail
+    spin_start "Postman: $what"
     while :; do
         pm_api "$what (checking the task)" GET "$path"
         status=$(jq -r '.status // empty' "$PM_OUT" 2>/dev/null || true)
         case $status in
-            completed) log_verbose "$what: task completed after $((SECONDS - start))s"; return 0 ;;
+            completed) spin_stop; log_verbose "$what: task completed after $((SECONDS - start))s"; return 0 ;;
             failed)
                 detail=$(jq -r '(.details.error // .error // .details // empty) | if type == "string" then . else tojson end' "$PM_OUT" 2>/dev/null | head -c 400 || true)
                 die "$EXIT_POSTMAN" "$what failed in Postman${detail:+: $detail}" "Why: Postman reported the task as failed" ;;
@@ -1632,6 +1674,7 @@ ai_decide() {
         ( ai_ops_ask 1; exit 0 ) & pids+=($!)
     fi
     log_info "Asking Claude ($AI_MODEL): $( [[ "$structure" == "true" ]] && echo "folders, ")$nb batch(es) of operations, at most $AI_PARALLEL at a time"
+    spin_start "Claude is choosing request names, folders and example bodies"
     for b in "${pids[@]}"; do wait "$b" || true; done
     if [[ "$structure" == "true" ]]; then ai_structure_finish || failed=$((failed + 1)); fi
     if [[ "$nb" -ge 1 ]]; then ai_ops_finish 1 || failed=$((failed + 1)); fi
@@ -1652,6 +1695,7 @@ ai_decide() {
         for p in "${running[@]}"; do wait "$p" || true; done
         for ((b = 2; b <= nb; b++)); do ai_ops_finish "$b" || failed=$((failed + 1)); done
     fi
+    spin_stop
 
     local u
     u=$(ai_usage | jq -r --argjson wall "$((SECONDS - started))" '"\(.calls) call(s), \(.in) tokens in / \(.out) out, $\(.cost * 10000 | round / 10000), \($wall) s"')
@@ -2070,6 +2114,7 @@ test_settings() {
     TEST_MAX_CASES=$(jq -r '.tests.maxCasesPerEndpoint // 12' "$CONFIG_FILE")
     TEST_TIMEOUT=$(jq -r '.tests.timeoutSeconds // 15' "$CONFIG_FILE")
     TEST_SENSITIVE=$(jq -c '.tests.sensitiveFields // ["password","accessToken","refreshToken","token","secret"]' "$CONFIG_FILE")
+    TEST_ACCEPTED=$(jq -c '.tests.accepted // []' "$CONFIG_FILE")
 }
 
 # Tests only go to this machine: http(s)://localhost, 127.0.0.1 or [::1], any port
@@ -2562,6 +2607,21 @@ test_code_facts() {
                    sideEffects: ([.[].sideEffects // [] | .[]] | group_by(.endpoint) | map({key: .[0].endpoint, value: unique_by([.file, .line])}) | from_entries),
                    headers: $old[0].headers}' --slurpfile old "$TEST_DIR/codefacts.json" \
         > "$TEST_DIR/codefacts.json.new" && mv "$TEST_DIR/codefacts.json.new" "$TEST_DIR/codefacts.json"
+    # an outside-call fact with a line that is not in the file (e.g. 0): the line of the call text in that file
+    local ep file line call n fixed='{}'
+    while IFS=$'\t' read -r ep file line call; do
+        [[ -n "$ep" && -n "$PROJECT_ROOT" && "$file" != /* && "$file" != *..* && -f "$PROJECT_ROOT/$file" ]] || continue
+        n=$(wc -l < "$PROJECT_ROOT/$file")
+        [[ "$line" =~ ^[0-9]+$ && "$line" -ge 1 && "$line" -le $((n + 1)) ]] && continue
+        line=""
+        [[ -n "$call" ]] && line=$(grep -nF -- "$(printf '%s' "$call" | sed -E 's/^[a-z]+: //' | cut -c1-40)" "$PROJECT_ROOT/$file" | head -1 | cut -d: -f1)
+        fixed=$(jq -c --arg ep "$ep" --arg f "$file" --arg l "${line:-0}" '.[$ep + "|" + $f] = ($l | tonumber)' <<<"$fixed")
+    done < <(jq -r '(.sideEffects // {}) | to_entries[] | .key as $k | .value[] | [$k, .file, (.line | tostring), (.call // "")] | @tsv' "$TEST_DIR/codefacts.json")
+    if [[ "$fixed" != "{}" ]]; then
+        jq --argjson fx "$fixed" '.sideEffects |= with_entries(.key as $k | .value |= map(($fx[$k + "|" + .file] // null) as $l
+            | if $l == null then . elif $l == 0 then . + {line: null, lineNote: "line unknown"} else . + {line: $l} end))' \
+            "$TEST_DIR/codefacts.json" > "$TEST_DIR/codefacts.json.new" && mv "$TEST_DIR/codefacts.json.new" "$TEST_DIR/codefacts.json"
+    fi
 }
 
 # The code facts applied to the steps: admin token on admin-only endpoints (not for 403 cases); on public endpoints
@@ -2817,6 +2877,7 @@ test_run_batch() {
     while IFS= read -r step; do
         i=$((i + 1))
         id=$(jq -r '.id' <<<"$step"); ep=$(jq -r '.endpoint' <<<"$step"); auth=$(jq -r '.auth' <<<"$step")
+        spin_text "Sending the test requests: batch $n, step $i of $total ($ep)"
         phase=$(jq -r '.phase' <<<"$step"); hmode=$(jq -r '.headerMode // empty' <<<"$step")
         method=${ep%% *}; path=${ep#* }
         local expect; expect=$(jq -r '.expect' <<<"$step")
@@ -2833,7 +2894,7 @@ test_run_batch() {
         while IFS= read -r dep; do if [[ -n "$dep" && -n "${failed[$dep]:-}" ]]; then bad=$dep; fi; done < <(jq -r '.dependsOn[]?' <<<"$step")
         if [[ -n "$bad" ]]; then
             # a setup step that could not run for a token or a header passes that reason on
-            local dcode=setup; case ${failed[$bad]} in no-token:*|header-*|stop|side-effect) dcode=${failed[$bad]} ;; esac
+            local dcode=setup; case ${failed[$bad]} in no-token:*|header-*|stop|side-effect|no-creator) dcode=${failed[$bad]} ;; esac
             failed[$id]=$dcode; test_record "$step" skipped "not run: setup step $bad $( [[ $dcode == setup ]] && echo failed || echo "could not run")" "" "$dcode"; continue
         fi
         if [[ "$auth" == "user" || "$auth" == "admin" ]] && [[ -z "${TOKENS[$auth]:-}" ]]; then
@@ -2870,6 +2931,36 @@ test_run_batch() {
                      | if ($p | length) > 0 and all($p[]; $F[0].admin[.] != null) then $p | join(", ") else empty end' "$TEST_DIR/endpoints.json")
             if [[ -n "$prod" && -z "${TOKENS[admin]:-}" ]]; then
                 failed[$id]="no-token:admin"; test_record "$step" skipped "not run: needs ${miss%%,*}, which only $prod (admin only) creates" "" "no-token:admin"; continue
+            fi
+            # no step of the plan and no operation of the spec gives this value: the case can never run in a test run
+            # (changes only on IDs created in the same run), so it is skipped on purpose
+            if ! jq -e --arg v "${miss%%,*}" 'any(.[]; .captures[$v] != null)' "$TEST_DIR/endpoints.json" >/dev/null \
+               && ! jq -e --arg v "${miss%%,*}" 'any((.setup + .cases + .cleanup)[]; (.capture // {})[$v] != null)' "$steps" >/dev/null; then
+                failed[$id]=no-creator; test_record "$step" skipped "not run: no endpoint of the spec creates ${miss%%,*}" "" no-creator; continue
+            fi
+            # only steps that were skipped on purpose (outside calls, IDs no endpoint creates) would have captured it
+            local capsteps capcode="" cs
+            capsteps=$(jq -r --arg v "${miss%%,*}" '(.setup + .cases + .cleanup)[] | select((.capture // {})[$v] != null) | .id' "$steps")
+            if [[ -n "$capsteps" ]]; then
+                capcode=on-purpose
+                while IFS= read -r cs; do
+                    case ${failed[$cs]:-} in side-effect|no-creator) ;; *) capcode="" ;; esac
+                done <<<"$capsteps"
+                if [[ -n "$capcode" ]]; then
+                    capcode=${failed[$(head -1 <<<"$capsteps")]}
+                    failed[$id]=$capcode
+                    test_record "$step" skipped "not run: needs ${miss%%,*}, which only $(head -1 <<<"$capsteps" ) would create, and that step was skipped on purpose" "" "$capcode"; continue
+                fi
+            fi
+            # only an endpoint with outside calls creates it, and that one is skipped on purpose
+            prod=$(jq -r --arg v "${miss%%,*}" '[to_entries[] | select(.value.captures[$v] != null) | .key] | join(" ")' "$TEST_DIR/endpoints.json")
+            if [[ -n "$prod" && "$ALLOW_SIDE_EFFECTS" != "true" ]]; then
+                local pk allside=true
+                while IFS= read -r pk; do [[ -n "$pk" && -z "${SIDE_EP[$pk]:-}" ]] && allside=false; done \
+                    < <(jq -r --arg v "${miss%%,*}" 'to_entries[] | select(.value.captures[$v] != null) | .key' "$TEST_DIR/endpoints.json")
+                if [[ "$allside" == "true" ]]; then
+                    failed[$id]=side-effect; test_record "$step" skipped "not run: needs ${miss%%,*}, which only an endpoint with outside calls creates" "" side-effect; continue
+                fi
             fi
             failed[$id]=1; test_record "$step" skipped "not run: variable $miss was not captured" "" capture; continue
         fi
@@ -3100,6 +3191,12 @@ test_verdicts() {
       | map(if .state == "ran" and ({endpoint, auth, expected: .expect, actual: .status} | surprise($cf)) and .verdict != "possible-bug"
             then . + {verdict: "possible-bug", reason: "auth surprise: HTTP \(.status) with auth \(.auth), and the code does not make this endpoint public or allow this role" + (if (.reason // "") != "" then " (review: \(.reason))" else "" end)}
             else . end)' "$TEST_DIR/verdicts-$n.json" > "$TEST_DIR/verdicts-$n.tmp" && mv "$TEST_DIR/verdicts-$n.tmp" "$TEST_DIR/verdicts-$n.json"
+    # findings a person accepted in the config (tests.accepted): no longer possible bugs
+    jq --argjson acc "${TEST_ACCEPTED:-[]}" '
+      map(. as $c | if .verdict == "possible-bug" then
+            (first($acc[] | select(.endpoint == $c.endpoint and ((.case // null) == null or .case == $c.id) and ((.status // null) == null or .status == $c.status))) // null) as $a
+            | if $a != null then . + {verdict: "accepted", reason: ("accepted in the config" + (if ($a.reason // "") != "" then ": " + $a.reason else "" end) + " (was: " + (.reason // "") + ")")} else . end
+          else . end)' "$TEST_DIR/verdicts-$n.json" > "$TEST_DIR/verdicts-$n.tmp" && mv "$TEST_DIR/verdicts-$n.tmp" "$TEST_DIR/verdicts-$n.json"
 }
 
 # ---- saving examples into the spec copy ----
@@ -3109,7 +3206,7 @@ test_save_examples() {   # test_save_examples <in spec> <out spec> <reduce: true
     jq --slurpfile V "$TEST_DIR/verdicts.json" --slurpfile E "$TEST_DIR/endpoints.json" --slurpfile T "$TEST_DIR/tested.json" \
        --argjson reduce "$reduce" --arg login "$AUTH_LOGIN" --argjson sens "$TEST_SENSITIVE" "$JQ_LIB$JQ_TEST"'
       $E[0] as $E
-      | ([$V[0][] | select((.verdict | IN("expected", "learned")) and .state == "ran")
+      | ([$V[0][] | select((.verdict | IN("expected", "learned", "accepted")) and .state == "ran")
           | select(.endpoint as $e | $T[0] | index([$e]))
           | select((.kind == "auth" and .status < 300) | not)
           | select(.response.json != null or ((.response.text // "") | length) > 0)]
@@ -3177,7 +3274,7 @@ test_print_plan() {
             + (if .auth == "admin" and ($admin | not) then "  (not run: no admin token)" else "" end)' "$TEST_DIR/plan-$b.steps.json" >&2
     done
     jq -r '
-      def lines($t): (.[$t] // {}) | to_entries[] | .key as $k | .value[] | "      \($k): \(.file):\(.line)  \(.rule // ((.kind // "") + " " + (.call // "")))";
+      def lines($t): (.[$t] // {}) | to_entries[] | .key as $k | .value[] | "      \($k): \(.file):\(.line // "?")  \(.rule // ((.kind // "") + " " + (.call // "")))";
       "  Code facts:", "    Public endpoints:", lines("public"), "    Admin-only endpoints:", lines("admin"), "    Outside calls:", lines("sideEffects"),
       "    Required headers:", ((.headers // [])[] | "      \(.header): \(.file):\(.line) -> {{\(.variable)}} on \(.endpoints | length) endpoint(s)")' "$TEST_DIR/codefacts.json" >&2
     printf '  Claude plan: %s\n' "$(test_usage plan)" >&2
@@ -3209,12 +3306,24 @@ saved_bugs() {   # saved_bugs <tested.json or ""> -> JSON lines {endpoint, id, .
     jq -c --slurpfile T "${1:-/dev/null}" "$JQ_LIB"'(($T[0]? // []) ) as $T
       | ops[] | .key as $k | select(($T | index([$k])) == null)
       | (.op["x-postman-sync"].verdicts // {}) | to_entries[] | select(.value.verdict == "possible-bug")
-      | {endpoint: $k, id: .key} + .value' "$SPEC_UPLOAD" 2>/dev/null || true
+      | {endpoint: $k, id: .key} + .value
+      | . as $c | select(any($acc[]; .endpoint == $c.endpoint and ((.case // null) == null or .case == $c.id) and ((.status // null) == null or .status == $c.status)) | not)' \
+        --argjson acc "$(jq -c '.tests.accepted // []' "$CONFIG_FILE" 2>/dev/null || echo '[]')" "$SPEC_UPLOAD" 2>/dev/null || true
 }
 
 # ---- the whole testing step (runs in a subshell: what the summary needs is written to $TEST_DIR) ----
 TEST_STOP=false; STEP_BATCH=0
 # ---- required headers (found in the code by the test plan; values in memory only) ----
+# hdr_in_code <file> <header>: the cited file exists and the header name is in it, or (named through a constant)
+# somewhere in the tracked code of the project (never in the files the code guard blocks)
+hdr_in_code() {
+    local file=$1 hdr=$2
+    [[ -n "$PROJECT_ROOT" && "$file" != /* && "$file" != *..* && -f "$PROJECT_ROOT/$file" ]] || return 1
+    grep -qiF -- "$hdr" "$PROJECT_ROOT/$file" && return 0
+    git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
+    git -C "$PROJECT_ROOT" grep -q -i -I -F -e "$hdr" -- ':!*.env*' ':!*.pem' ':!*.key' ':!*.jks' ':!*.p12' \
+        ':!**/application-*' ':!**/bootstrap-*' 2>/dev/null
+}
 # apply_required_headers <json list>: endpoints again from the patterns (current spec), header parameters added to
 # the spec copy, the list saved as x-postman-sync.requiredHeaders
 apply_required_headers() {
@@ -3236,11 +3345,11 @@ carry_required_headers() {
     fi
     while IFS= read -r h; do
         file=$(jq -r '.file' <<<"$h"); hdr=$(jq -r '.header' <<<"$h")
-        if [[ -n "$PROJECT_ROOT" && "$file" != /* && "$file" != *..* && -f "$PROJECT_ROOT/$file" ]] && grep -qiF -- "$hdr" "$PROJECT_ROOT/$file"; then
+        if hdr_in_code "$file" "$hdr"; then
             keep=$(jq -c --argjson h "$h" '. + [$h]' <<<"$keep")
         else
             msg_block "⚠" "Required header $hdr is no longer in the spec copy" \
-                "$file (where the code checked it) is gone or no longer mentions $hdr (project root: ${PROJECT_ROOT:-unknown})" \
+                "$file (where the code checked it) is gone, or the code no longer mentions $hdr (project root: ${PROJECT_ROOT:-unknown})" \
                 "the header parameter is removed from the Postman requests; the environment variable stays" "-" \
                 "If the code still needs it, run from the service's project folder (the git root), with --retest for one of its endpoints: $(rerun_cmd)"
         fi
@@ -3265,7 +3374,7 @@ test_required_headers() {
             else
                 lines=$(wc -l < "$PROJECT_ROOT/$file")
                 if [[ ! "$line" =~ ^[0-9]+$ || "$line" -lt 1 || "$line" -gt $((lines + 1)) ]]; then bad="line $line is not in $file"
-                elif ! grep -qiF -- "$hdr" "$PROJECT_ROOT/$file"; then bad="$file does not mention $hdr"; fi
+                elif ! hdr_in_code "$file" "$hdr"; then bad="neither $file nor any other tracked file of the project mentions $hdr"; fi
             fi
             eps=$(jq -c --argjson h "$h" --arg base "$SERVER_PATH" "$JQ_LIB"'([ops[] | .key]) as $k | [$h.endpoints[] as $p | pat_ops($p; $k; $base)[]] | unique' "$SPEC_UPLOAD")
             [[ -z "$bad" && "$eps" == "[]" ]] && bad="its endpoint patterns match no operation"
@@ -3292,8 +3401,12 @@ test_required_headers() {
 
 # Values: PSYNC_HEADER_<NAME>, else a hidden prompt in a terminal, else none (the cases that need it are not run)
 test_header_values() {
-    local hdr var where val need
-    while IFS=$'\t' read -r hdr where need; do
+    local hdr var where val need line lines=()
+    # the list first: inside a loop fed by a pipe, stdin is the pipe, and the prompt must read the terminal
+    mapfile -t lines < <(jq -r --slurpfile T "$TEST_DIR/targets.json" '(.headers // [])[] | [.header, "\(.file):\(.line)",
+                ((.endpoints | length) as $all | ((.endpoints - ($T[0].targets // [])) | length) < $all | tostring)] | @tsv' "$TEST_DIR/codefacts.json")
+    for line in "${lines[@]+"${lines[@]}"}"; do
+        IFS=$'\t' read -r hdr where need <<<"$line"
         [[ -n "$hdr" ]] || continue
         var="PSYNC_HEADER_$(printf '%s' "$hdr" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9\n' '_')"
         if [[ -n "${!var:-}" ]]; then HEADERS[$hdr]=${!var}; HDRSRC[$hdr]="shell variable $var"; echo "value of $hdr: from shell variable $var" >> "$TEST_DIR/headers.txt"; continue; fi
@@ -3306,8 +3419,7 @@ test_header_values() {
         else
             HDRFAIL[$hdr]="$var is not set, and there is no terminal to ask in"
         fi
-    done < <(jq -r --slurpfile T "$TEST_DIR/targets.json" '(.headers // [])[] | [.header, "\(.file):\(.line)",
-                ((.endpoints | length) as $all | ((.endpoints - ($T[0].targets // [])) | length) < $all | tostring)] | @tsv' "$TEST_DIR/codefacts.json")
+    done
     val=""
 }
 
@@ -3335,7 +3447,19 @@ test_header_cases() {
 # ---- messages of the tests (in the summary): what was not run, why, and the exact command to run it ----
 test_msg() {   # test_msg <icon> <what> <why> <done> <not run> <fix>
     msg_block "$@" 2>> "$TEST_DIR/messages.txt"
-    log_warn "Tests: $2 (details in the summary)"
+}
+# The messages, short (default): ✖ in full; ⚠ as the headline and the Fix lines. With -v: all in full.
+show_messages() {   # show_messages <file>
+    [[ -s "$1" ]] || return 0
+    if [[ "$VERBOSE" == "true" ]]; then cat "$1" >&2; return 0; fi
+    awk -v arrow="    → " '
+      BEGIN { esc = sprintf("%c", 27) }
+      { plain = $0; gsub(esc "\\[[0-9;]*[A-Za-z]", "", plain); gsub(/\r/, "", plain) }
+      plain ~ /^(✖|⚠) / { full = (plain ~ /^✖/); infix = 0; print; next }
+      full { print; next }
+      plain ~ /^    Fix: / { infix = 1; sub(/^    Fix: +/, "", $0); print arrow $0; next }
+      infix && plain ~ /^             / { sub(/^             /, "", $0); print "      " $0; next }
+      { infix = 0 }' "$1" >&2
 }
 test_retest() { local e=(); mapfile -t e; retest_cmd "${e[@]}"; }   # endpoints on stdin, one per line
 test_messages() {
@@ -3351,8 +3475,9 @@ test_messages() {
         nc=$(jq --arg c "$code" '[.[] | select(.state == "skipped" and .phase == "case" and (.skipCode // "other") == $c)] | length' "$v")
         eps=$(jq -r --arg c "$code" '[.[] | select(.state == "skipped" and .phase == "case" and (.skipCode // "other") == $c) | .endpoint] | unique[]' "$v")
         ne=$(grep -c . <<<"$eps"); cmd=$(test_retest <<<"$eps")
-        # skipped on purpose (outside calls without --allow-side-effects): a warning, not "tests incomplete"
-        [[ "$code" == "side-effect" ]] || total=$((total + nc))
+        # skipped on purpose (outside calls without --allow-side-effects, IDs no endpoint creates): a warning,
+        # not "tests incomplete"
+        [[ "$code" == "side-effect" || "$code" == "no-creator" ]] || total=$((total + nc))
         case $code in
             stop)
                 if jq -e '.kind == "token"' "$TEST_DIR/stop.json" >/dev/null 2>&1; then
@@ -3391,9 +3516,14 @@ test_messages() {
                         "requests with the value from ${HDRSRC[$hn]:-?} got the status the code answers for a wrong value ($fact), while the token still works" \
                         "$done" "$nc case(s) on $ne endpoint(s):"$'\n'"$list" "Check the value, export $var=<right value>, then run:"$'\n'"$cmd"
                 fi ;;
+            no-creator)
+                test_msg "⚠" "$nc case(s) can't run in a test: no endpoint of the spec creates the ID they need" \
+                    "$(jq -r --arg c "$code" '[.[] | select(.state == "skipped" and (.skipCode // "") == $c) | .why | sub("^not run: "; "")] | unique | join("; ")' "$v"). Tests change or delete only what the same run created." \
+                    "$done" "$nc case(s) on $ne endpoint(s):"$'\n'"$list" \
+                    "Nothing to do (this is not a failure). Test these endpoints by hand in Postman, or add an endpoint that creates the ID." ;;
             side-effect)
                 test_msg "⚠" "$nc success case(s) were not run: their endpoints call outside services, or may (no code facts)" \
-                    "$( { jq -r --argjson e "$(jq -R . <<<"$eps" | jq -s .)" '.sideEffects | to_entries[] | select(.key as $k | $e | index([$k])) | "\(.key): " + (.value | map("\(.kind) at \(.file):\(.line) (\(.call | .[0:60]))") | join(", "))' "$TEST_DIR/codefacts.json"
+                    "$( { jq -r --argjson e "$(jq -R . <<<"$eps" | jq -s .)" '.sideEffects | to_entries[] | select(.key as $k | $e | index([$k])) | "\(.key): " + (.value | map("\(.kind) at \(.file)" + (if .line != null then ":\(.line)" else " (line unknown)" end) + " (\(.call | .[0:60]))") | join(", "))' "$TEST_DIR/codefacts.json"
                          jq -r '[.[] | select(.skipCode == "side-effect" and (.why | test("no code facts"))) | .endpoint] | unique | if length > 0 then "no code facts (fallback plan) for: " + join(", ") else empty end' "$v"; } )" \
                     "$done; validation cases that fail before the outside call ran" "$nc case(s) on $ne endpoint(s):"$'\n'"$list" \
                     "If these calls go to test doubles or sandboxes on this machine, run:"$'\n'"$cmd --allow-side-effects" ;;
@@ -3491,6 +3621,7 @@ run_tests() {
     done
     # plans: at most ai.parallel Claude calls at a time
     local t0=$SECONDS
+    spin_start "Claude is reading the code and planning the tests ($nb batch(es), usually 30-90 s)"
     for ((b = 1; b <= nb; b++)); do
         while [[ ${#running[@]} -ge $AI_PARALLEL ]]; do
             wait -n "${running[@]}" 2>/dev/null || true
@@ -3499,11 +3630,12 @@ run_tests() {
         ( test_plan_ask "$b" "$(sed -n "${b}p" "$TEST_DIR/batches.txt")"; exit 0 ) & running+=($!)
     done
     for p in "${running[@]}"; do wait "$p" || true; done
+    spin_stop
     TEST_PLAN_WALL=$((SECONDS - t0))
     test_code_facts
     local se_k se_v
     while IFS=$'\t' read -r se_k se_v; do [[ -n "$se_k" ]] && SIDE_EP[$se_k]=$se_v; done \
-        < <(jq -r '.sideEffects // {} | to_entries[] | [.key, (.value | map("\(.kind) at \(.file):\(.line)") | join(", "))] | @tsv' "$TEST_DIR/codefacts.json")
+        < <(jq -r '.sideEffects // {} | to_entries[] | [.key, (.value | map("\(.kind) at \(.file)" + (if .line != null then ":\(.line)" else " (line unknown)" end)) | join(", "))] | @tsv' "$TEST_DIR/codefacts.json")
     test_required_headers
     [[ "$PLAN_ONLY" == "true" ]] || test_header_values
     for ((b = 1; b <= nb; b++)); do
@@ -3519,15 +3651,18 @@ run_tests() {
     # run: one batch after the other, each step in order
     log_info "Tests: running $(jq -s 'map(.setup + .cases + .cleanup | length) | add' "$TEST_DIR"/plan-*.steps.json) request(s) against $TEST_BASE"
     t0=$SECONDS
+    spin_start "Sending the test requests"
     test_token_check
     for ((b = 1; b <= nb; b++)); do
         STEP_BATCH=$b; test_run_batch "$b"
         cat "$TEST_DIR/run-$b.warn" >> "$TEST_DIR/warnings.txt" 2>/dev/null || true
         cat "$TEST_DIR/run-$b.left" >> "$TEST_DIR/warnings.txt" 2>/dev/null || true
     done
+    spin_stop
     TEST_RUN_WALL=$((SECONDS - t0))
     # review: at most ai.parallel Claude calls at a time
     t0=$SECONDS; running=()
+    spin_start "Claude is reviewing the answers ($nb batch(es))"
     for ((b = 1; b <= nb; b++)); do
         test_review_prepare "$b"
         while [[ ${#running[@]} -ge $AI_PARALLEL ]]; do
@@ -3537,6 +3672,7 @@ run_tests() {
         ( test_review_ask "$b"; exit 0 ) & running+=($!)
     done
     for p in "${running[@]}"; do wait "$p" || true; done
+    spin_stop
     TEST_REVIEW_WALL=$((SECONDS - t0))
     for ((b = 1; b <= nb; b++)); do
         test_verdicts "$b"
@@ -3549,11 +3685,17 @@ run_tests() {
         "$TEST_DIR/verdicts.json" > "$TEST_DIR/tested.json"
     test_messages
     # save into the spec copy; keep it well under the 10 MB limit of Spec Hub
-    test_save_examples "$SPEC_UPLOAD" "$TEST_DIR/spec.tested.json" false
+    # a failure while saving keeps the test results: the spec keeps its earlier examples, the summary says why
+    if ! test_save_examples "$SPEC_UPLOAD" "$TEST_DIR/spec.tested.json" false 2> "$TEST_DIR/save.err"; then
+        test_msg "✖" "The new examples could not be saved" "$(head -c 300 "$TEST_DIR/save.err" | tr '\n' ' ')" \
+            "the test results above are complete; Postman keeps the earlier examples" "the new examples of this run" \
+            "Please report this message (a bug in postman-sync). Run again with -v: $(rerun_cmd) -v"
+        cp "$SPEC_UPLOAD" "$TEST_DIR/spec.tested.json"
+    fi
     local size; size=$(wc -c < "$TEST_DIR/spec.tested.json")
     if [[ $size -gt 8000000 ]]; then
         echo "The spec would be $((size / 1000)) KB with every example; only one example per status is saved" >> "$TEST_DIR/warnings.txt"
-        test_save_examples "$SPEC_UPLOAD" "$TEST_DIR/spec.tested.json" true
+        test_save_examples "$SPEC_UPLOAD" "$TEST_DIR/spec.tested.json" true 2>> "$TEST_DIR/save.err" || cp "$SPEC_UPLOAD" "$TEST_DIR/spec.tested.json"
         size=$(wc -c < "$TEST_DIR/spec.tested.json")
         if [[ $size -gt 9500000 ]]; then
             echo "The spec would still be $((size / 1000)) KB: no new examples are saved" >> "$TEST_DIR/warnings.txt"
@@ -3561,7 +3703,10 @@ run_tests() {
         fi
     fi
     jq -e '.openapi or .swagger' "$TEST_DIR/spec.tested.json" >/dev/null && cp "$TEST_DIR/spec.tested.json" "$SPEC_UPLOAD"
-    test_save_verdicts
+    if ! test_save_verdicts 2> "$TEST_DIR/verdicts.err"; then
+        test_msg "⚠" "The verdicts of this run could not be saved" "$(head -c 300 "$TEST_DIR/verdicts.err" | tr '\n' ' ')" \
+            "the test results above are complete" "saving the verdicts for later runs" "Please report this message (a bug in postman-sync)."
+    fi
     test_summary
 }
 
@@ -3575,16 +3720,19 @@ test_summary() {
          cases: ($v | length),
          expected: ([$v[] | select(.verdict == "expected")] | length), learned: ([$v[] | select(.verdict == "learned")] | length),
          bugs: ([$v[] | select(.verdict == "possible-bug")] | length), planErrors: ([$v[] | select(.verdict == "plan-error")] | length),
+         accepted: ([$v[] | select(.verdict == "accepted")] | length),
          unreviewed: ([$v[] | select(.verdict == "unreviewed")] | length), skipped: ([$v[] | select(.verdict == "skipped")] | length),
          saved: ([$spec[0].paths[][] | objects | (.["x-postman-sync"].generatedExamples // []) | length] | add // 0),
          plan: $plan, review: $review, runSeconds: $run, planSeconds: $pw, reviewSeconds: $rw}' > "$TEST_DIR/summary.json"
     TEST_BUGS=$(jq '.bugs' "$TEST_DIR/summary.json")
-    TEST_SUMMARY=$(jq -r '"\(.endpoints) endpoint(s), \(.cases) case(s): \(.expected) expected, \(.learned) learned, \(.bugs) possible bug(s), \(.skipped) not run"
+    TEST_SUMMARY=$(jq -r '"\(.endpoints) endpoint(s), \(.cases) case(s): \(.expected) expected, \(.learned) learned, \(.bugs) possible bug(s), \(.skipped) not run" + (if .accepted > 0 then ", \(.accepted) accepted" else "" end)
                           + (if .planErrors > 0 then ", \(.planErrors) plan error(s)" else "" end) + (if .unreviewed > 0 then ", \(.unreviewed) not reviewed" else "" end)' "$TEST_DIR/summary.json")
     echo "$TEST_BUGS" > "$TEST_DIR/bugs"
     printf '%s\n' "$TEST_SUMMARY" > "$TEST_DIR/summary.txt"
     test_token_lines > "$TEST_DIR/tokens.txt"
     log_info "Tests: $TEST_SUMMARY"
+    local nm; nm=$(grep -cE '^(\x1b\[[0-9;]*m)?(✖|⚠) ' "$TEST_DIR/messages.txt" 2>/dev/null || true)
+    [[ "${nm:-0}" -gt 0 ]] && log_warn "Tests: $nm message(s) about cases that did not run or fell back: see the summary"
 }
 
 test_token_lines() {   # where each token came from (never the value)
@@ -3603,40 +3751,98 @@ test_usage() {   # test_usage plan|review: the Claude calls of that kind
         "\(length) call(s), \(map((.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)) | add) tokens in / \(map(.usage.output_tokens // 0) | add) out, $\(map(.total_cost_usd // 0) | add * 10000 | round / 10000), \((map(.duration_ms // 0) | add) / 1000 | floor) s of calls, \(map(.num_turns // 0) | add) turns" end'
 }
 
+test_cost_short() {   # test_cost_short plan|review: "$0.17, 43 s" (calls added up)
+    local f
+    for f in "$RUN_DIR/ai/$1"-*.result.json; do [[ -e "$f" ]] && jq -c 'select(type == "object")' "$f" 2>/dev/null || true; done \
+        | jq -rs 'if length == 0 then "no calls" else "$\(map(.total_cost_usd // 0) | add * 100 | round / 100), \((map(.duration_ms // 0) | add) / 1000 | floor) s" end'
+}
+
 # The test part of the summary (after the sync)
 test_report() {
     [[ -n "$TEST_DIR" && -s "$TEST_DIR/summary.txt" ]] || return 0
-    printf '  Tests: %s\n' "$(cat "$TEST_DIR/summary.txt")" >&2
-    if [[ -s "$TEST_DIR/saved-bugs.jsonl" ]]; then
-        printf '    Possible bugs saved by earlier runs (endpoint not tested again; fix it, then use --retest):\n' >&2
-        jq -r '"    POSSIBLE BUG (\(.date)): \(.endpoint) [\(.id)]: expected \(.expect), got \(.status) - \(.reason)"' "$TEST_DIR/saved-bugs.jsonl" >&2
-    fi
+    local V="$TEST_DIR/verdicts.json" short=110
+    [[ "$VERBOSE" == "true" ]] && short=100000
+    section "Tests"
     if [[ ! -f "$TEST_DIR/summary.json" ]]; then
-        if [[ -s "$TEST_DIR/warnings.txt" ]]; then sed 's/^/    - /' "$TEST_DIR/warnings.txt" >&2; fi
-        if [[ -s "$TEST_DIR/messages.txt" ]]; then echo >&2; cat "$TEST_DIR/messages.txt" >&2; fi
-        return 0
+        row "Result" "$(cat "$TEST_DIR/summary.txt")"
+    else
+        row "Tested" "$(jq -r '"\(.endpoints) endpoint(s), \(.cases) case(s)"' "$TEST_DIR/summary.json")"
+        row "Result" "$(jq -r --arg g "$GREEN" --arg y "$YELLOW" --arg r "$RED" --arg d "$DIM" --arg n "$NC" '
+            [ "\($g)✔\($n) \(.expected) passed",
+              (if .learned > 0 then "\($y)~\($n) \(.learned) different but fine" else empty end),
+              (if .accepted > 0 then "\($g)✓\($n) \(.accepted) accepted" else empty end),
+              (if .bugs > 0 then "\($r)✖\($n) \(.bugs) possible bug(s)" else "\($g)✖\($n) 0 possible bugs" end),
+              (if .skipped > 0 then "\($d)○\($n) \(.skipped) not run" else empty end),
+              (if (.planErrors + .unreviewed) > 0 then "\($y)!\($n) \(.planErrors + .unreviewed) not saved" else empty end) ] | join("   ")' "$TEST_DIR/summary.json")"
+        row "Examples" "$(jq -r '"\(.saved) saved in Postman'"'"'s copy of the spec"' "$TEST_DIR/summary.json")"
+        [[ "$VERBOSE" == "true" ]] && row "Tokens" "$(sed 's/ token: /: /' "$TEST_DIR/tokens.txt" | paste -sd '|' - | sed 's/|/ · /g')$( [[ -s "$TEST_DIR/headers.txt" ]] && printf '\n%s' "$(cat "$TEST_DIR/headers.txt")")"
+        if [[ "$VERBOSE" == "true" ]]; then
+            row "Claude" "plan: $(test_usage plan)"$'\n'"review: $(test_usage review)"
+        else
+            row "Claude" "plan $(test_cost_short plan) · review $(test_cost_short review) · requests $(jq -r '.runSeconds' "$TEST_DIR/summary.json") s"
+        fi
     fi
-    sed 's/^/    /' "$TEST_DIR/tokens.txt" >&2
-    jq -r '"    Examples saved in the spec: \(.saved)", "    Claude plan (reads the code): \(.plan)", "    Claude review (reads the code): \(.review)", "    Requests took \(.runSeconds) s"' "$TEST_DIR/summary.json" >&2
-    # what the code says about access, with the place in the code, for a person to check
-    if [[ -f "$TEST_DIR/codefacts.json" ]]; then
+    local accept_hint='"tests": {"accepted": [ ... ]}'
+    if jq -e 'any(.[]; .verdict == "possible-bug")' "$V" >/dev/null 2>&1; then
+        section "${RED}✖${NC}${BOLD} Possible bugs: please check"
+        jq -r --argjson w "$short" '[.[] | select(.verdict == "possible-bug")]
+            | def cut: if length > $w then .[0:$w - 1] + "…" else . end;
+              (.[] | "    \(.endpoint)  expected \(.expect), got \(.status)  [\(.id)]", "      \(.reason | cut)"),
+              "    Fine as it is? Add it to \"tests\": {\"accepted\": [...]} in .postman-sync.json, e.g.",
+              "      {\"endpoint\": \"\(.[0].endpoint)\", \"case\": \"\(.[0].id)\", \"reason\": \"...\"}"' "$V" >&2
+    fi
+    if [[ -s "$TEST_DIR/saved-bugs.jsonl" ]]; then
+        section "${RED}✖${NC}${BOLD} Possible bugs saved by earlier runs (not tested again; after a fix use --retest)"
+        jq -r --argjson w "$short" 'def cut: if length > $w then .[0:$w - 1] + "…" else . end;
+            "    \(.endpoint)  [\(.id)]  (\(.date))", "      expected \(.expect), got \(.status): \(.reason | cut)"' "$TEST_DIR/saved-bugs.jsonl" >&2
+    fi
+    if jq -e 'any(.[]; .verdict == "learned")' "$V" >/dev/null 2>&1; then
+        section "${YELLOW}~${NC}${BOLD} Different from the spec, but fine (saved as examples)"
+        if [[ "$VERBOSE" == "true" ]]; then
+            jq -r '[.[] | select(.verdict == "learned")] | .[]
+                | "    \(.endpoint)  [\(.id)]  \(.status) instead of \(.expect)", "      \(.reason)"' "$V" >&2
+        else
+            # one line per kind of difference, e.g. "403 instead of 401 on 4 endpoint(s): ..."
+            jq -r '[.[] | select(.verdict == "learned")] | group_by([.status, .expect])[]
+                | ([.[].endpoint] | unique) as $e
+                | "    \(.[0].status) instead of \(.[0].expect) on \($e | length) endpoint(s): \($e | join(", ") | if length > 90 then .[0:89] + "…" else . end)"' "$V" >&2
+        fi
+    fi
+    if jq -e 'any(.[]; .verdict == "accepted")' "$V" >/dev/null 2>&1; then
+        section "${GREEN}✓${NC}${BOLD} Accepted in the config"
+        jq -r '.[] | select(.verdict == "accepted") | "    \(.endpoint)  [\(.id)]  got \(.status)"' "$V" >&2
+    fi
+    if jq -e 'any(.[]; .verdict == "plan-error" or .verdict == "unreviewed")' "$V" >/dev/null 2>&1; then
+        section "${YELLOW}!${NC}${BOLD} Not saved as examples"
+        jq -r --argjson w "$short" '[.[] | select(.verdict == "plan-error" or .verdict == "unreviewed")] | .[:10][]
+            | def cut: if length > $w then .[0:$w - 1] + "…" else . end; "    \(.endpoint)  [\(.id)]: \(.reason | cut)"' "$V" >&2
+    fi
+    if jq -e 'any(.[]; .verdict == "skipped")' "$V" >/dev/null 2>&1; then
+        section "${DIM}○${NC}${BOLD} Not run (why and what to do: see the messages below)"
+        jq -r '[.[] | select(.verdict == "skipped") | .why | sub("^not run: "; "")] | group_by(.) | .[] | "    \(length) × \(.[0])"' "$V" >&2
+    fi
+    if [[ -f "$TEST_DIR/codefacts.json" && -f "$TEST_DIR/summary.json" ]]; then
+        section "Code facts (from reading the code; please check them)"
         jq -r '
-          def lines($t): if (.[$t] | length) == 0 then "      (none found)" else (.[$t] | to_entries[] | .key as $k | .value[] | "      \($k): \(.file):\(.line)  \(.rule)") end;
-          "    Public endpoints (per code):", lines("public"), "    Admin-only endpoints (per code):", lines("admin"),
-          (if (.sideEffects // {}) != {} then "    Outside calls (per code):", (.sideEffects | to_entries[] | .key as $k | .value[] | "      \($k): \(.kind) at \(.file):\(.line)  \(.call)") else empty end)' "$TEST_DIR/codefacts.json" >&2
+          def pl($t; $label): (.[$t] // {}) | to_entries | if length == 0 then empty
+            else "    \($label | . + (" " * (15 - length)))" + (map(.key + "  →  " + (.value[0].file | split("/") | last) + (if .value[0].line != null then ":" + (.value[0].line | tostring) else " (line unknown)" end)) | join("\n                   ")) end;
+          pl("public"; "Public"), pl("admin"; "Admin only"), pl("sideEffects"; "Outside calls"),
+          ((.headers // [])[] | "    Header         \(.header)  →  \(.file | split("/") | last):\(.line), sent as {{\(.variable)}}"),
+          (if ((.public // {}) | length) == 0 and ((.admin // {}) | length) == 0 then "    Public / admin  none found" else empty end)' \
+            "$TEST_DIR/codefacts.json" >&2 2>/dev/null || true
+        [[ "$VERBOSE" == "true" ]] || printf '    %s(-v shows the full paths and the code rules)%s\n' "$DIM" "$NC" >&2
     fi
-    jq -r '.headers // [] | if length == 0 then empty else "    Required headers (per code; the value is never shown):", (.[] | "      \(.header): \(.file):\(.line)  \(.rule) -> {{\(.variable)}} on \(.endpoints | length) endpoint(s), missing or wrong = \(.status)") end' \
-        "$TEST_DIR/codefacts.json" >&2 2>/dev/null || true
-    [[ -s "$TEST_DIR/headers.txt" ]] && sed 's/^/      /' "$TEST_DIR/headers.txt" >&2
-    jq -r '.[] | select(.verdict == "possible-bug") | "    POSSIBLE BUG: \(.endpoint) [\(.id)]: expected \(.expect), got \(.status) - \(.reason)"' "$TEST_DIR/verdicts.json" >&2
-    jq -r '[.[] | select(.verdict == "learned")] | .[:20][] | "    learned: \(.endpoint) [\(.id)]: \(.status) instead of \(.expect) - \(.reason)"' "$TEST_DIR/verdicts.json" >&2
-    jq -r '[.[] | select(.verdict == "plan-error" or .verdict == "unreviewed")] | .[:10][] | "    not saved: \(.endpoint) [\(.id)]: \(.reason)"' "$TEST_DIR/verdicts.json" >&2
-    local sk; sk=$(jq -r '[.[] | select(.verdict == "skipped") | .why] | group_by(.) | map("\(length) \(.[0])") | join("; ")' "$TEST_DIR/verdicts.json")
-    if [[ -n "$sk" ]]; then printf '    skipped: %s\n' "$sk" >&2; fi
     local cl; cl=$( { cat "$TEST_DIR"/run-*.autoclean 2>/dev/null || true; } | wc -l)
-    if [[ "$cl" -gt 0 ]]; then printf '    cleaned up: %s resource(s) created by the tests\n' "$cl" >&2; fi
-    if [[ -s "$TEST_DIR/warnings.txt" ]]; then printf '    Test warnings:\n' >&2; head -n 15 "$TEST_DIR/warnings.txt" | sed 's/^/      - /' >&2; fi
-    if [[ -s "$TEST_DIR/messages.txt" ]]; then echo >&2; cat "$TEST_DIR/messages.txt" >&2; fi
+    [[ "$cl" -gt 0 ]] && { echo >&2; row "Cleanup" "$cl resource(s) created by the tests were deleted again"; }
+    if [[ -s "$TEST_DIR/warnings.txt" ]]; then
+        if [[ "$VERBOSE" == "true" ]]; then
+            section "Notes from the tests"
+            sed -E 's/^(Test (plan|review) [0-9]+: )//' "$TEST_DIR/warnings.txt" | sed 's/^/    • /' >&2
+        else
+            printf '\n    %s%s note(s) from the tests: run with -v to read them%s\n' "$DIM" "$(grep -c . "$TEST_DIR/warnings.txt")" "$NC" >&2
+        fi
+    fi
+    if [[ -s "$TEST_DIR/messages.txt" ]]; then section "What to do"; show_messages "$TEST_DIR/messages.txt"; fi
     return 0
 }
 
@@ -4137,43 +4343,54 @@ verify_sync() {
     return 0
 }
 
+# ---- the summary at the end: sections with a label, symbols, long text shortened (full with -v) ----
+row() {   # row <label> <text>: the label in bold, continuation lines indented
+    printf '  %s%-13s%s %s\n' "$BOLD" "$1" "$NC" "$(printf '%s' "$2" | sed '2,$s/^/                /')" >&2
+}
+section() { printf '\n  %s%s%s\n' "$BOLD" "$1" "$NC" >&2; }
 report() {
-    local s="$RUN_DIR/status.json" kind limit=10
+    local s="$RUN_DIR/status.json" limit=5
     [[ "$VERBOSE" == "true" ]] && limit=100000
     log_step "Summary"
-    printf '  Operations: %s\n' "$(jq -r '[.status[]] as $s | "\([$s[] | select(. == "new")] | length) added, \([$s[] | select(. == "changed")] | length) updated, \(.removed | length) removed, \([$s[] | select(. == "unchanged")] | length) unchanged" + ([$s[] | select(. == "retry")] | length | if . > 0 then ", \(.) asked Claude again" else "" end)' "$s")" >&2
+    local ops
+    ops=$(jq -r '[.status[]] as $s | "\([$s[] | select(. == "new")] | length) added, \([$s[] | select(. == "changed")] | length) updated, \(.removed | length) removed, \([$s[] | select(. == "unchanged")] | length) unchanged" + ([$s[] | select(. == "retry")] | length | if . > 0 then ", \(.) asked Claude again" else "" end)' "$s")
+    row "Operations" "$ops"
     jq -r --argjson l "$limit" '
-        ([.status | to_entries[] | select(.value == "new") | .key] | {k: "added", v: .}),
-        ([.status | to_entries[] | select(.value == "changed") | .key] | {k: "updated", v: .}),
-        ([.status | to_entries[] | select(.value == "retry") | .key] | {k: "asked Claude again", v: .}),
-        (.removed | {k: "removed", v: .})
-        | .k as $k | (.v[:$l][] | "    \($k): \(.)"), (if (.v | length) > $l then "    ... and \(.v | length - $l) more \($k) (use -v)" else empty end)' "$s" >&2
+        ([.status | to_entries[] | select(.value == "new") | .key] | {k: "+ added  ", v: .}),
+        ([.status | to_entries[] | select(.value == "changed") | .key] | {k: "~ updated", v: .}),
+        ([.status | to_entries[] | select(.value == "retry") | .key] | {k: "? retried", v: .}),
+        (.removed | {k: "- removed", v: .})
+        | .k as $k | (.v[:$l][] | "                \($k) \(.)"), (if (.v | length) > $l then "                ... and \(.v | length - $l) more (use -v)" else empty end)' "$s" >&2
     if [[ -n "$BASELINE_FILE" ]]; then
         local other
         other=$(jq -r -n --slurpfile o "$BASELINE_FILE" --slurpfile n "$SPEC_UPLOAD" '
             $o[0] as $o | $n[0] as $n
             | [($o + $n) | keys[] | select(IN("paths", "components", "definitions") | not) | select($o[.] != $n[.])] | join(", ")')
-        [[ -n "$other" ]] && printf '  Other spec changes: %s\n' "$other" >&2
+        [[ -n "$other" ]] && row "Other changes" "$other"
     fi
-    printf '  Claude: %s\n' "${AI_STATUS:-not used}" >&2
-    if [[ -s "$AI_WARNINGS" ]] || jq -e '(.aiWarnings // []) | length > 0' "$RUN_DIR/decisions.json" >/dev/null 2>&1; then
-        printf '  Warnings:\n' >&2
-        { cat "$AI_WARNINGS"; jq -r '(.aiWarnings // [])[]' "$RUN_DIR/decisions.json"; } | head -n 20 | sed 's/^/    - /' >&2
-    fi
-    [[ -n "$RESTORE_REPORT" ]] && printf '  Moved into their tag folder before the sync (same request IDs):\n%s\n' "$RESTORE_REPORT" >&2
-    [[ -n "$STALE_REPORT" ]] && printf '  Moved to "%s":\n%s\n' "$REMOVED_FOLDER" "$STALE_REPORT" >&2
+    row "Claude" "${AI_STATUS:-not used}"
+    row "Collection" "$( [[ "$VERIFY_SUMMARY" == *in-sync* ]] && printf '%s✔%s ' "$GREEN" "$NC")$VERIFY_SUMMARY"$'\n'"https://go.postman.co/collection/$COLLECTION_ID"
+    row "Postman" "$SYNC_COUNT sync(s)$( [[ "$COLLECTION_PATCHED" == "true" ]] && echo ", collection settings changed")"
+    local e envs=""; for e in "${ENV_REPORT[@]}"; do envs+="$e"$'\n'; done
+    [[ -n "$envs" ]] && row "Environments" "${envs%$'\n'}"
+    [[ -n "$RESTORE_REPORT" ]] && row "Moved back" "into their tag folder before the sync (same request IDs):"$'\n'"$(sed 's/^ *//' <<<"$RESTORE_REPORT")"
+    [[ -n "$STALE_REPORT" ]] && row "Moved" "to \"$REMOVED_FOLDER\":"$'\n'"$(sed 's/^ *//' <<<"$STALE_REPORT")"
     if [[ -s "$RUN_DIR/requests.before.tsv" ]]; then
         request_list "$RUN_DIR/collection.final.json" > "$RUN_DIR/requests.after.tsv"
         local gone
         gone=$(join -t $'\t' -v1 <(sort "$RUN_DIR/requests.before.tsv") <(sort "$RUN_DIR/requests.after.tsv") | cut -f2- | paste -sd ',' - | sed 's/,/, /g')
-        [[ -n "$gone" ]] && printf '  Requests deleted by Postman (removeOrphans): %s\n' "$gone" >&2
+        [[ -n "$gone" ]] && row "Deleted" "by Postman (removeOrphans): $gone"
+    fi
+    if [[ -s "$AI_WARNINGS" ]] || jq -e '(.aiWarnings // []) | length > 0' "$RUN_DIR/decisions.json" >/dev/null 2>&1; then
+        if [[ "$VERBOSE" == "true" ]]; then
+            row "Notes" "$({ cat "$AI_WARNINGS"; jq -r '(.aiWarnings // [])[]' "$RUN_DIR/decisions.json"; } | head -n 20 | sed 's/^/• /')"
+        else
+            row "Notes" "$({ cat "$AI_WARNINGS"; jq -r '(.aiWarnings // [])[]' "$RUN_DIR/decisions.json"; } | grep -c .) note(s) about the spec from Claude (-v)"
+        fi
     fi
     test_report
-    printf '  Check: %s\n' "$VERIFY_SUMMARY" >&2
-    local e; for e in "${ENV_REPORT[@]}"; do printf '  Environment %s\n' "$e" >&2; done
-    printf '  Postman writes this run: %s sync(s)%s\n' "$SYNC_COUNT" "$( [[ "$COLLECTION_PATCHED" == "true" ]] && echo ", collection changed")" >&2
-    printf '  Collection: https://go.postman.co/collection/%s\n' "$COLLECTION_ID" >&2
-    printf '  Took: %ss\n' "$((SECONDS - RUN_START))" >&2
+    echo >&2
+    row "Took" "$((SECONDS - RUN_START)) s"
 }
 
 # --ai-only: show the decisions this run would use, write nothing
@@ -4246,7 +4463,8 @@ sync_run() {
         printf '%s\n' "stopped with an error (the sync went on without new examples)" > "$TEST_DIR/summary.txt"
         rm -f "$TEST_DIR/summary.json"
         local tg; tg=$(jq -r '.targets[]?' "$TEST_DIR/targets.json" 2>/dev/null | paste -sd '\t' -)
-        test_msg "✖" "Testing stopped with an unexpected error" "a bug in postman-sync, or an answer it did not expect (run with -v for details)" \
+        local lasterr; lasterr=$(tail -n 1 "$RUN_DIR/last-error.txt" 2>/dev/null || true)
+        test_msg "✖" "Testing stopped with an unexpected error" "a bug in postman-sync, or an answer it did not expect${lasterr:+; it failed at $lasterr} (run with -v for details)" \
             "the sync goes on with the Part 1 copy of the spec (no new examples)" "the tests of this run" \
             "Run the tests again with -v and report the output: $(IFS=$'\t'; retest_cmd $tg) -v"
         echo all > "$TEST_DIR/incomplete"
@@ -4308,16 +4526,19 @@ sync_run() {
         log_success "Sync complete!"
     fi
     local tests; tests=$(head -1 "$TEST_DIR/summary.txt" 2>/dev/null || echo "not run")
+    if [[ -f "$TEST_DIR/summary.json" ]]; then
+        tests=$(jq -r '[ "\(.expected) passed", (if .learned > 0 then "\(.learned) different but fine" else empty end),
+                         (if .accepted > 0 then "\(.accepted) accepted" else empty end), "\(.bugs) possible bug(s)",
+                         (if .skipped > 0 then "\(.skipped) not run" else empty end)] | join(", ")' "$TEST_DIR/summary.json")
+    fi
     RESULT_TEXT="$synced; tests: $tests"
     if [[ "${SAVED_BUGS:-0}" -gt 0 ]]; then RESULT_TEXT="$RESULT_TEXT; $SAVED_BUGS possible bug(s) saved by earlier runs"; fi
     # incomplete tests come first (the list of possible bugs is incomplete too); then possible bugs
     if [[ "${TEST_INCOMPLETE:-0}" != "0" ]]; then
-        RESULT_TEXT="$RESULT_TEXT; tests incomplete (see the messages above)"
-        if [[ "${TEST_BUGS:-0}" -gt 0 ]]; then RESULT_TEXT="$RESULT_TEXT; $TEST_BUGS possible bug(s) in the cases that ran"; fi
+        RESULT_TEXT="$RESULT_TEXT; incomplete (see the messages above)"
         exit "$EXIT_INCOMPLETE"
     fi
     if [[ "${TEST_BUGS:-0}" -gt 0 || "${SAVED_BUGS:-0}" -gt 0 ]]; then
-        [[ "${TEST_BUGS:-0}" -gt 0 ]] && RESULT_TEXT="$RESULT_TEXT; $TEST_BUGS possible bug(s)"
         exit "$EXIT_BUGS"
     fi
 }

@@ -89,6 +89,7 @@ Environment variables:
 | `tests.maxCasesPerEndpoint` | no (12) | Cases per endpoint (1–50), most important first |
 | `tests.timeoutSeconds` | no (15) | Per request |
 | `tests.sensitiveFields` | no | Field names whose values are replaced by `<redacted>` (default `password`, `accessToken`, `refreshToken`, `token`, `secret`; any name containing "password" or "secret" too) |
+| `tests.accepted` | no | Findings you accept, so they are no longer possible bugs (and no longer keep exit 8): a list of `{"endpoint": "GET /health", "case": "s-get-health-no-token", "reason": "health is public"}`. Instead of `case`, `status` (the answer status) accepts every possible bug of that endpoint with that status. The summary prints the line to paste for each possible bug. Also clears saved possible bugs of earlier runs |
 
 `auth.<role>.type` (the config holds only names of shell variables, never a secret):
 
@@ -204,7 +205,9 @@ are exit 0.
              postman-sync.sh -e local --retest "GET /api/orders" --retest "POST /api/orders" --retest "PUT /api/users/me"
 ```
 
-`✖` = a step failed, `⚠` = something was skipped or fell back. For a stop of the whole run, "Done" names the steps
+`✖` = a step failed, `⚠` = something was skipped or fell back. In the summary of the tests ("What to do"), a `✖`
+message is shown in full and a `⚠` message as its headline and its Fix lines (the command to run); `-v` shows every
+message in full. For a stop of the whole run, "Done" names the steps
 that finished and how many writes reached Postman, "Not run" the steps that did not. The last line of every run is
 `Result: exit <code> - <summary>`.
 
@@ -273,7 +276,8 @@ need it (admin-only endpoints per code, steps that need an ID only an admin-only
 **Headers the code requires.** The plan reports headers other than `Authorization` that the code checks (a filter,
 an interceptor or a required `@RequestHeader`) and the spec does not document: name, endpoint patterns, file and line,
 and the status for a missing or wrong value. The script gives Claude the places that read headers (file:line from
-`git grep`) and checks each answer: a valid name, a file of the project that mentions it, a line in it, and patterns
+`git grep`) and checks each answer: a valid name, a file of the project with that line, the name in that file or (when
+the code keeps it in a constant) in another tracked file of the project, and patterns
 that match operations. It is saved in `x-postman-sync.requiredHeaders`, and each of its endpoints gets a required
 header parameter `"{{internalSecret}}"` (camelCase of the name without `X-`) in the spec copy, so the Postman requests
 send it; every environment gets the variable as a secret with an empty shared value. The value comes from
@@ -371,6 +375,21 @@ the schema, gets a small generated file: text, PNG or PDF by the field's encodin
 text/html answers are saved as they are; other content types (PDF, CSV, images, octet-stream, ...) are saved as a note
 with status, content type and size. Answers over 50 KB keep the first 50 KB, are marked truncated, and their example
 name ends in "(truncated)".
+
+**IDs no endpoint creates:** a case that needs an ID which no operation of the spec returns (for example a device
+registered elsewhere) can never run in a test run, because tests change or delete only what the same run created. It
+is skipped on purpose with a ⚠ message (not exit 9), like a case that needs an ID only an outside-call endpoint creates.
+
+**While it runs:** in a terminal, a slow spinner shows what is happening (Claude choosing names, reading the code and
+planning, the requests with a step counter, the review, Postman tasks) and the seconds so far. It never appears in
+logs, pipes or CI (`PSYNC_NO_SPINNER=1` turns it off).
+
+**Summary:** sections with a label: Operations, Claude, Collection (with the link), Postman writes, Environments,
+then Tests: ✔ passed, ~ different but fine (one line per kind, e.g. "403 instead of 401 on 4 endpoint(s)"), ✓
+accepted, ✖ possible bugs (with an example `tests.accepted` line), ○ not run (grouped by reason), ! not saved, the
+code facts (file name and line), and "What to do". Commands in messages use `postman-sync` when that is the command on
+the PATH. `-v` adds the tokens, the full reasons and paths, Claude's notes, the Claude usage in detail and every
+message in full.
 
 **Report:** endpoints tested; cases (expected / learned / possible bugs / skipped); every possible bug on one line;
 examples saved; where each token came from (never the value); Claude calls, tokens, cost, time and turns for the
