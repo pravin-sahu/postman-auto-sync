@@ -303,7 +303,11 @@ is removed from the requests (with a message).
    POST with a path ID) only on IDs created by a POST in this run (never a fixed ID, never the log-in), a cleanup step
    that restores the calling account when a case changes it (`PUT /users/me`), at most `maxCasesPerEndpoint` cases.
    Each code fact must name a known endpoint, a file of the project and a line in it.
-   Invalid → asked once more → fallback: the script cases plus one success case from the decided example.
+   Invalid → asked once more → the steps that still break a rule (and the steps that depend on them) are dropped and
+   the rest of Claude's plan runs, with its code facts (a ⚠ message lists them). Only when a problem names no step,
+   or Claude did not answer, the fallback runs: the script cases plus one success case from the decided example. A
+   fallback plan has no code facts, so the success cases of POST, PUT, PATCH and DELETE are skipped (⚠, not exit 9):
+   it is unknown whether they call outside services. `--allow-side-effects` runs them.
    Then the facts are applied: steps on admin-only endpoints use the admin token (except 403 cases), and the
    no-token script case of a public endpoint expects its documented 2xx.
 4. **Run** with curl, only to the local `baseUrl`: setup → cases (deletes last) → cleanup, `--max-time

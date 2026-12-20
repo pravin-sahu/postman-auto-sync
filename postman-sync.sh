@@ -2651,6 +2651,39 @@ test_auto_setup() {
         "$TEST_DIR/plan-$n.steps.json" > "$TEST_DIR/plan-$n.steps.tmp" && mv "$TEST_DIR/plan-$n.steps.tmp" "$TEST_DIR/plan-$n.steps.json"
 }
 
+# An invalid plan after the retry: the steps with problems (and the steps that depend on them) are dropped and the
+# rest is checked again, until it is valid. Public/admin facts with a bad location are dropped; an outside-call fact
+# is kept (safer: its success cases are skipped). Fails when a problem names no step (then the fallback runs).
+test_plan_prune() {
+    local n=$1 keys=$2 i ids eps a e
+    a="$TEST_DIR/plan-$n.answer.json"; e="$TEST_DIR/plan-$n.errors.txt"
+    : > "$TEST_DIR/plan-$n.dropped.txt"
+    for i in 1 2 3 4 5 6 7 8; do
+        # not problems for a pruned plan: an endpoint left without own cases (the script cases cover it), and the
+        # location of an outside-call fact
+        grep -vE '^no case for |^codeFacts: ' "$e" > "$e.left" || true
+        eps=$(sed -nE 's/^codeFacts: //; T; s/( is not an operation key|: file .*|: line .*)$//p' "$e" | jq -R 'select(length > 0)' | jq -s 'unique')
+        [[ -s "$e.left" || "$eps" != "[]" ]] || return 0
+        ids=$(sed -nE 's/^step id ([a-z0-9-]+) is used more than once.*/\1/p; s/^([a-z0-9][a-z0-9-]{0,59}): .*/\1/p' "$e.left" | jq -R 'select(length > 0)' | jq -s 'unique')
+        if [[ "$ids" == "[]" && -s "$e.left" ]]; then return 1; fi
+        jq -r --argjson ids "$ids" '[(.setup // []), (.cases // []), (.cleanup // [])] | add | .[] | select(.id as $i | $ids | index([$i])) | "\(.id) (\(.endpoint))"' "$a" \
+            | while IFS= read -r l; do printf '%s: %s\n' "$l" "$(grep -m1 -F "${l%% *}: " "$e.left" | sed -E 's/^[a-z0-9-]+: //')"; done >> "$TEST_DIR/plan-$n.dropped.txt"
+        jq --argjson ids "$ids" --argjson eps "$eps" '
+          def deps($gone): [(.setup // []), (.cases // []), (.cleanup // [])] | add
+            | [.[] | select((.dependsOn // []) | any(. as $d | $gone | index([$d]))) | .id] | unique;
+          . as $p | ($ids | until(. as $g | (($p | deps($g)) - $g) | length == 0; (. as $g | . + ($p | deps($g))) | unique)) as $gone
+          | .setup |= map(select(.id as $i | $gone | index([$i]) | not))
+          | .cases |= map(select(.id as $i | $gone | index([$i]) | not))
+          | .cleanup |= map(select(.id as $i | $gone | index([$i]) | not))
+          | .codeFacts.publicEndpoints |= map(select(.endpoint as $k | $eps | index([$k]) | not))
+          | .codeFacts.adminOnlyEndpoints |= map(select(.endpoint as $k | $eps | index([$k]) | not))' "$a" > "$a.tmp" && mv "$a.tmp" "$a"
+        test_plan_validate "$n" "$keys"
+        # the outside-call facts with a bad location stay (their errors repeat; they are not a reason to fail)
+        [[ "$ids" == "[]" ]] && { grep -vE '^no case for |^codeFacts: ' "$e" > "$e.left" || true; [[ -s "$e.left" ]] || return 0; }
+    done
+    return 1
+}
+
 test_plan_ask() {   # one batch: ask, check, ask once more with the problems, else the fixed fallback
     local n=$1 keys=$2 try rc=0
     local CC_CODE=true      # read-only code tools for this call (claude_call)
@@ -2670,10 +2703,25 @@ test_plan_ask() {   # one batch: ask, check, ask once more with the problems, el
         fi
     done
     [[ $rc -eq 2 ]] && touch "$RUN_DIR/ai/plan-$n.budget"
+    local total0; total0=$(jq '[(.setup // []), (.cases // []), (.cleanup // [])] | add | length' "$TEST_DIR/plan-$n.answer.json" 2>/dev/null || echo 0)
+    if [[ $rc -eq 0 ]] && test_plan_prune "$n" "$keys"; then
+        jq -r --arg n "$n" '(.warnings // [])[:5][] | "Test plan \($n): \(.)"' "$TEST_DIR/plan-$n.answer.json" >> "$TEST_DIR/plan-$n.warn"
+        local nd total1; nd=$(grep -c . "$TEST_DIR/plan-$n.dropped.txt" || true)
+        total1=$(jq '[(.setup // []), (.cases // []), (.cleanup // [])] | add | length' "$TEST_DIR/plan-$n.answer.json")
+        [[ $((total0 - total1 - nd)) -gt 0 ]] && echo "and $((total0 - total1 - nd)) step(s) that depended on them" >> "$TEST_DIR/plan-$n.dropped.txt"
+        nd=$((total0 - total1))
+        msg_block "⚠" "Test plan $n: $nd step(s) of Claude's plan were dropped; the rest runs" \
+            "they broke a rule after the retry (for example an ID that no step of this run creates)" \
+            "the valid part of Claude's plan runs, with its code facts; the script cases cover every endpoint" \
+            "$(sed 's/^/- /' "$TEST_DIR/plan-$n.dropped.txt" | head -n 12)" \
+            "Usually nothing: an endpoint that only works on an ID no endpoint of the spec creates cannot be tested (changes only on IDs created in the run). To try the plan again: $(jq -r '.[]' <<<"$keys" | test_retest)" \
+            2> "$TEST_DIR/plan-$n.msg"
+        echo claude > "$TEST_DIR/plan-$n.source"; return 0
+    fi
     local why="no answer from Claude ($(tail -c 200 "$RUN_DIR/ai/plan-$n-$try.err" 2>/dev/null | tr '\n' ' ' || true))"
     [[ $rc -eq 0 ]] && why="the plan was not valid after a retry: $(head -1 "$TEST_DIR/plan-$n.errors.txt")"
     msg_block "⚠" "Test plan $n: Claude's plan was not used" "$why" \
-        "the fixed fallback plan runs instead: the script cases and one success case per endpoint" \
+        "the fixed fallback plan runs instead: the script cases and one success case per endpoint (success cases of POST, PUT, PATCH and DELETE are skipped: without the code facts it is unknown whether they call outside services)" \
         "business-rule, 404 and 403 cases and the code facts of: $(jq -r 'join(", ")' <<<"$keys")" \
         "Check that 'claude -p hello' works (login, budget ai.maxBudgetUsd), then run:"$'\n'"$(jq -r '.[]' <<<"$keys" | test_retest)" 2> "$TEST_DIR/plan-$n.msg"
     echo fallback > "$TEST_DIR/plan-$n.source"
@@ -2759,7 +2807,8 @@ test_token_check() {
 # Runs every step of one batch in order; results go to run-<n>.jsonl (redacted: no secret is written)
 test_run_batch() {
     local n=$1 total i=0 step id ep method path auth vars miss url body query headers phase hmode hn
-    local steps="$TEST_DIR/plan-$n.steps.json"
+    local steps="$TEST_DIR/plan-$n.steps.json" batch_src
+    batch_src=$(cat "$TEST_DIR/plan-$n.source" 2>/dev/null || echo fallback)
     local -A failed=() admin_ep=()
     local varsfile="$TEST_DIR/run-$n.vars.json"   # captured values only (IDs, names): no secrets
     echo '{}' > "$varsfile"
@@ -2793,6 +2842,11 @@ test_run_batch() {
         # outside services (mail, payment, ...): success-path steps are not run unless --allow-side-effects
         if [[ "$ALLOW_SIDE_EFFECTS" != "true" && -n "${SIDE_EP[$ep]:-}" && -z "$hmode" && "$expect" =~ ^2 ]]; then
             failed[$id]=side-effect; test_record "$step" skipped "not run: $ep calls an outside service (${SIDE_EP[$ep]})" "" side-effect; continue
+        fi
+        # fallback plan (no code facts): it is unknown whether a change calls outside services, so the success cases of
+        # POST, PUT, PATCH and DELETE are not run unless --allow-side-effects
+        if [[ "$ALLOW_SIDE_EFFECTS" != "true" && "$batch_src" != "claude" && "$method" != "GET" && -z "$hmode" && "$expect" =~ ^2 ]]; then
+            failed[$id]=side-effect; test_record "$step" skipped "not run: no code facts (fallback plan), so it is unknown whether $ep calls an outside service" "" side-effect; continue
         fi
         # headers the code requires: a value is needed (except for the header a missing/wrong-header case is about)
         local hcode=""
@@ -3338,8 +3392,9 @@ test_messages() {
                         "$done" "$nc case(s) on $ne endpoint(s):"$'\n'"$list" "Check the value, export $var=<right value>, then run:"$'\n'"$cmd"
                 fi ;;
             side-effect)
-                test_msg "⚠" "$nc success case(s) were not run: their endpoints call outside services" \
-                    "$(jq -r --argjson e "$(jq -R . <<<"$eps" | jq -s .)" '.sideEffects | to_entries[] | select(.key as $k | $e | index([$k])) | "\(.key): " + (.value | map("\(.kind) at \(.file):\(.line) (\(.call | .[0:60]))") | join(", "))' "$TEST_DIR/codefacts.json")" \
+                test_msg "⚠" "$nc success case(s) were not run: their endpoints call outside services, or may (no code facts)" \
+                    "$( { jq -r --argjson e "$(jq -R . <<<"$eps" | jq -s .)" '.sideEffects | to_entries[] | select(.key as $k | $e | index([$k])) | "\(.key): " + (.value | map("\(.kind) at \(.file):\(.line) (\(.call | .[0:60]))") | join(", "))' "$TEST_DIR/codefacts.json"
+                         jq -r '[.[] | select(.skipCode == "side-effect" and (.why | test("no code facts"))) | .endpoint] | unique | if length > 0 then "no code facts (fallback plan) for: " + join(", ") else empty end' "$v"; } )" \
                     "$done; validation cases that fail before the outside call ran" "$nc case(s) on $ne endpoint(s):"$'\n'"$list" \
                     "If these calls go to test doubles or sandboxes on this machine, run:"$'\n'"$cmd --allow-side-effects" ;;
             *)

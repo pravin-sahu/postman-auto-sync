@@ -26,7 +26,9 @@ Known limits) and GUIDE.md (reference). Keep both in step with any behaviour cha
   from `PSYNC_HEADER_<NAME>` or a hidden prompt (memory only, never shown to Claude).
 - Verdicts are saved per operation in `x-postman-sync.verdicts`; saved possible bugs keep exit 8 until the endpoint
   changes or is re-tested (`--retest` after a code-only fix). Endpoints with outside calls (code facts) skip success
-  cases unless `--allow-side-effects`: a ⚠ warning, not exit 9.
+  cases unless `--allow-side-effects`: a ⚠ warning, not exit 9. An invalid plan after the retry is pruned
+  (`test_plan_prune`: broken steps and their dependants dropped); a fallback plan (no code facts) skips the success
+  cases of POST/PUT/PATCH/DELETE the same way.
   JSON, form-urlencoded and multipart bodies; binary answers saved as a note; over 50 KB marked truncated.
   `--plan-only` prints the checked plan: no login, no request, no write.
 - Messages: every failure or skip uses `msg_block` / `die` / `test_msg` (what, Why, Done, Not run, Fix with the exact

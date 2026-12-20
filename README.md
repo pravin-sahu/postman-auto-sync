@@ -153,6 +153,9 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
 - **Outside calls are found by reading the code;** a call Claude misses runs. Success cases of the endpoints it finds
   are skipped by default with a ⚠ warning (not exit 9); `--allow-side-effects` runs them, so use it only with test
   doubles or sandboxes.
+- **When Claude's plan breaks a rule** after the retry, only the broken steps (for example a step on an ID that no
+  endpoint of the spec creates) are dropped. If no usable plan is left, the fallback skips the success cases of
+  POST, PUT, PATCH and DELETE, because without the code facts it is unknown whether they send mail, push or payments.
 - **A saved possible bug keeps exit 8** on every run until the endpoint changes or is re-tested: after fixing the bug
   in the code without a spec change, run `--retest "<METHOD /path>"` to clear it.
 - **No token refresh during a run:** a token rejected mid-run stops the tests (exit 9); run the printed `--retest`
