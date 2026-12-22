@@ -39,7 +39,42 @@ git add .postman-sync.json && git commit -m "postman-sync IDs"
 it now holds. Everyone else pulls that commit first and then syncs, so all runs update the same spec and collection.
 
 Run it again whenever the API changes. A run with no API change makes **no** Postman writes and no Claude calls
-(about 8 s).
+(about 10 s).
+
+**Install it as a command** (optional), so you can type `postman-sync` in any project:
+
+```bash
+ln -s /path/to/postman-sync.sh ~/.local/bin/postman-sync     # ~/.local/bin must be on your PATH
+```
+
+## Everyday use
+
+Run every command in the project folder (where `.postman-sync.json` is), with the service running.
+
+| You want to … | Command |
+|---|---|
+| Update Postman after an API change (and test what changed) | `postman-sync` (same as `postman-sync -e local`) |
+| Update Postman without testing | `postman-sync --no-test` |
+| See Claude's test plan first, without sending or writing anything | `postman-sync --plan-only` |
+| Test one endpoint again (e.g. after fixing a bug in the code) | `postman-sync --retest "POST /api/products"` |
+| Test every endpoint | `postman-sync --retest-all` |
+| Sync another environment (no tests: they only run against localhost) | `postman-sync -e staging` |
+| Check the config without any network call | `postman-sync -n` |
+| Set up the test profile once (roles, headers, outside calls) | `postman-sync --discover` |
+| Answer new questions of the test profile | `postman-sync --review` |
+| After code changes, re-check the profile facts of the changed files | `postman-sync --discover --changed` |
+
+Tokens and secret values come from shell variables or a hidden prompt, never from files:
+
+```bash
+export POSTMAN_API_KEY=PMAK-...              # always
+export PSYNC_USER_TOKEN=...                  # tests; with a test profile: PSYNC_<ROLE>_TOKEN per role
+export PSYNC_HEADER_X_INTERNAL_SECRET=...    # only if the code requires such a header
+```
+
+The last line of every run is `Result: exit <code> - <summary>`: 0 = all good, 8 = possible bugs (listed above it),
+9 = some tests could not run (the message gives the exact command to run them), 1-7 = the run stopped (the message
+says why and how to fix it). Full list: GUIDE.md section 7.
 
 ## Requirements
 

@@ -1,6 +1,10 @@
 # postman-sync guide
 
-Reference for postman-sync 3.2. For an overview and the Known limits, see README.md.
+Reference for postman-sync 3.2. For an overview, everyday commands and the Known limits, see README.md.
+
+Contents: 1. Setup · 2. Command line · 3. Config fields · 4. What is stored where · 5. Claude decisions ·
+6. Sync behaviour you should know · 7. Exit codes · 8. Troubleshooting · 9. Known limits ·
+10. Tests and saved examples · 11. Test profile
 
 ## 1. Setup
 
@@ -261,10 +265,10 @@ the testing limits listed there.
 After a sync with new or changed endpoints, postman-sync tests those endpoints against your **local** service and
 saves the real responses as examples. Nothing to test (no API change) = no requests, no prompt, no Claude call.
 
-**When:** only if the `-e` environment's `baseUrl` is `localhost`, `127.0.0.1` or `::1` (not blocked), a user token
-is available, the `claude` CLI is there and neither `--no-test` nor `--no-ai` is given. Otherwise the summary says
-"Tests: skipped: <why>" and the sync is done as before (exit 0). If testing stops with an error, the sync still
-completes with the Part 1 result.
+**When:** only if the `-e` environment's `baseUrl` is `localhost`, `127.0.0.1` or `::1` (not blocked), neither
+`--no-test` nor `--no-ai` is given and `tests.enabled` is not `false`; those are skipped on purpose (exit 0). If a
+token or the `claude` CLI is missing, the tests are not run and the run ends with exit 9 and a message with the fix.
+If testing stops with an error, the sync still completes with the Part 1 result.
 
 **Token order** (per role; the first that works wins): 1. `PSYNC_USER_TOKEN` / `PSYNC_ADMIN_TOKEN`;
 2. `auth.<role>` in the config; 3. a hidden prompt (`Paste user token:`, then `Paste admin token (Enter to skip):`),
@@ -284,8 +288,7 @@ need it (admin-only endpoints per code, steps that need an ID only an admin-only
 an interceptor or a required `@RequestHeader`) and the spec does not document: name, endpoint patterns, file and line,
 and the status for a missing or wrong value. The script gives Claude the places that read headers (file:line from
 `git grep`) and checks each answer: a valid name, a file of the project with that line, the name in that file or (when
-the code keeps it in a constant) in another tracked file of the project, and patterns
-that match operations. It is saved in `x-postman-sync.requiredHeaders`, and each of its endpoints gets a required
+the code keeps it in a constant) in another tracked file of the project, and patterns that match operations. It is saved in `x-postman-sync.requiredHeaders`, and each of its endpoints gets a required
 header parameter `"{{internalSecret}}"` (camelCase of the name without `X-`) in the spec copy, so the Postman requests
 send it; every environment gets the variable as a secret with an empty shared value. The value comes from
 `PSYNC_HEADER_<NAME>` (upper case, `-` becomes `_`), else a hidden prompt in a terminal, else the cases that need it
