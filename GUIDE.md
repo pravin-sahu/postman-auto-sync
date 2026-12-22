@@ -1,6 +1,6 @@
 # postman-sync guide
 
-Reference for postman-sync 3.0. For an overview and the Known limits, see README.md.
+Reference for postman-sync 3.2. For an overview and the Known limits, see README.md.
 
 ## 1. Setup
 
@@ -40,7 +40,9 @@ postman-sync.sh [options]
 | `--retest "<METHOD /path>"` | Also test this endpoint when it did not change (repeatable), e.g. `--retest "POST /api/products"` |
 | `--retest-all` | Test every endpoint |
 | `--plan-only` | Show Claude's checked test plan (phase, endpoint, case, role, body keys, expected status, what would not run) and the code facts. No login, no test request, nothing saved, nothing written to Postman or the config (Part 1 decisions are worked out, as with `--ai-only`) |
-| `--allow-side-effects` | Also run the success cases of endpoints that call outside services (default: skipped, exit 9) |
+| `--allow-side-effects` | Also run the success cases of endpoints that call outside services (default: skipped with a warning) |
+| `--discover [--changed]` | Test profile: Claude reads the codebase once, the script checks the facts, you answer the questions; no sync (section 11). `--changed`: re-check only facts whose files changed |
+| `--review` | Answer the open questions of the test profile, accept or edit it; no sync (section 11) |
 | `--recreate` | Ignore the saved IDs and create a new spec, collection and environments (the old ones stay) |
 | `--spec-only` | Fetch, check and print the spec as JSON (needs only the service) |
 | `-n, --dry-run` | Check the config and print the plan, including the test steps; no network calls, no Claude, no app requests |
@@ -60,7 +62,10 @@ Environment variables:
 | `POSTMAN_SYNC_RETRIES` | 3 | Retries after 429 or 5xx (POST is never retried, see section 7) |
 | `POSTMAN_SYNC_AI_TIMEOUT` | 300 | Seconds per Claude call |
 | `POSTMAN_SYNC_AI_RATE_WAIT` | 30 | Seconds to wait after a Claude rate-limit answer (doubles once) |
-| `PSYNC_USER_TOKEN`, `PSYNC_ADMIN_TOKEN` | | Tokens for the tests (first choice, section 10). Never stored or printed |
+| `PSYNC_USER_TOKEN`, `PSYNC_ADMIN_TOKEN` | | Tokens for the tests (first choice, section 10). With a test profile: `PSYNC_<ROLE>_TOKEN` per role. Never stored or printed |
+| `PSYNC_FIXTURE_<NAME>` | | IDs from other services for a test profile (section 11) |
+| `PSYNC_NO_SPINNER` | | `1` turns the progress spinner off |
+| `POSTMAN_SYNC_DISCOVER_TIMEOUT` | 1500 | Seconds per Claude call of `--discover` |
 | `PSYNC_HEADER_<NAME>` | | Value of a header the code requires (section 10), e.g. `PSYNC_HEADER_X_INTERNAL_SECRET`. Never stored, printed or shown to Claude |
 
 ## 3. Config fields (`.postman-sync.json`)
@@ -83,12 +88,14 @@ Environment variables:
 | `ai.maxRunBudgetUsd` | no (5) | Spending cap per run; later operations use the fallback. With parallel calls, it can be passed by up to 3 calls in flight |
 | `ai.batchSize` | no (15) | Operations per Claude call (1–15) |
 | `ai.parallel` | no (4) | Claude calls at the same time (1–4). Lower it if you hit rate limits |
+| `ai.discoverMaxTurns`, `ai.discoverBudgetUsd` | no (40, 3) | Limits per Claude call of `--discover` |
 | `auth.user` | for tests | How the tests get the user token (types below). Without it: `PSYNC_USER_TOKEN` or the hidden prompt |
 | `auth.admin` | no | The same for an admin token (403 role cases, admin-only endpoints) |
 | `tests.enabled` | no (`true`) | `false` turns testing off |
 | `tests.maxCasesPerEndpoint` | no (12) | Cases per endpoint (1–50), most important first |
 | `tests.timeoutSeconds` | no (15) | Per request |
 | `tests.sensitiveFields` | no | Field names whose values are replaced by `<redacted>` (default `password`, `accessToken`, `refreshToken`, `token`, `secret`; any name containing "password" or "secret" too) |
+| `profile` | written by `--discover` | The test profile (section 11) |
 | `tests.accepted` | no | Findings you accept, so they are no longer possible bugs (and no longer keep exit 8): a list of `{"endpoint": "GET /health", "case": "s-get-health-no-token", "reason": "health is public"}`. Instead of `case`, `status` (the answer status) accepts every possible bug of that endpoint with that status. The summary prints the line to paste for each possible bug. Also clears saved possible bugs of earlier runs |
 
 `auth.<role>.type` (the config holds only names of shell variables, never a secret):
@@ -391,21 +398,14 @@ code facts (file name and line), and "What to do". Commands in messages use `pos
 the PATH. `-v` adds the tokens, the full reasons and paths, Claude's notes, the Claude usage in detail and every
 message in full.
 
-**Report:** endpoints tested; cases (expected / learned / possible bugs / skipped); every possible bug on one line;
-examples saved; where each token came from (never the value); Claude calls, tokens, cost, time and turns for the
-plan and the review; "Public endpoints (per code)" and "Admin-only endpoints (per code)", each with file, line and
-rule, for a person to check.
-Exit 8 = the sync worked but there are possible bugs.
-
-Typical figures (demo API, 19 endpoints, `sonnet`, code-aware): first run 115 cases, 79 examples, tests $0.42-0.48
-(plan about $0.25-0.28 with 21 turns, review about $0.17-0.20), whole run 88-98 s; one changed endpoint about $0.07
-and 43 s; no change 0 calls, 11 s. The spec copy
-with all examples is about 170 KB.
+Typical figures (`sonnet`): demo API with 19 endpoints, all tested: about 115 cases and 80 examples, plan about
+$0.30-0.40, review about $0.20-0.35, 1.5-2.5 minutes; one changed endpoint about $0.07 and 45 s; no change: no Claude
+call, about 10 s. A 57-endpoint service: about 290 cases, $1.5-2, about 9 minutes.
 
 In the collection, Postman names each saved response after the response description (for example "Bad Request"),
-so several examples of one status share that name; Claude's name is the example summary in the spec. Tested
-(2026-12-18): the example key, `summary`, `description` and `x-postman-name` do not change the name, and a response
-renamed through the API gets its old name back at the next sync (the collection stays in-sync).
+so several examples of one status share that name; Claude's name is the example summary in the spec. The example
+key, `summary`, `description` and `x-postman-name` do not change it; a rename in the collection makes it out-of-sync
+and is undone by the next sync.
 
 ## 11. Test profile (optional)
 

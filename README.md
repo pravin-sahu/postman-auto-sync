@@ -3,7 +3,9 @@
 Keeps a Postman collection in sync with your service's OpenAPI spec, with one command.
 
 ```bash
-postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<METHOD /path>"] [-c config] ...
+postman-sync.sh [-e env] [-c config] [--no-ai] [--ai-only] [--no-test] [--retest "<METHOD /path>"] [--retest-all]
+                [--plan-only] [--allow-side-effects] ...
+postman-sync.sh --discover [--changed] | --review     # test profile (no sync)
 ```
 
 - **The script does all the fixed work** through the Postman REST API (curl + jq): checks, spec upload, collection
@@ -14,12 +16,9 @@ postman-sync.sh [-e env] [--no-ai] [--ai-only] [--no-test] [--retest "<METHOD /p
   descriptions, example bodies, path variables and which response values to save. It runs headless with **no tools,
   no MCP and no Postman key**, and returns JSON that the script validates. Without Claude (`--no-ai`, or no `claude`
   CLI) a fixed fallback is used.
-- **Then it tests what changed** against your local service and saves the real responses as examples (Part 2):
-  Claude reads your controllers, services, security config and exception handler (read-only Read/Grep/Glob, guarded:
-  no secrets, no ignored or local-profile files, nothing outside the project), plans the cases and reviews the
-  answers (JSON only, never a token); the script gets the token,
-  sends every request with curl, redacts secrets and puts the examples into the spec copy, so they survive every
-  later sync. No change = no tests, no prompt, no Claude call.
+- **Then it tests what changed** against your local service and saves the real responses as examples (Part 2).
+  Claude reads the code read-only and plans and reviews; the script sends every request. No change = no tests, no
+  prompt, no Claude call.
 - **No extra files in your repo:** only `.postman-sync.json`, which stores the spec, collection and environment IDs.
   Claude's decisions are stored in Postman's copy of the spec (`x-postman-sync` markers), and that copy is the
   baseline for the next run.
@@ -53,8 +52,6 @@ Run it again whenever the API changes. A run with no API change makes **no** Pos
 | yq (mikefarah v4) | only if the spec endpoint serves YAML |
 | flock | optional; without it a `mkdir` lock is used (macOS) |
 
-Node, npx and the Postman MCP server are **not** needed any more.
-
 ## What a run does
 
 1. Checks the config, the key, the service health and the spec (OpenAPI 3.0/3.1 or Swagger 2.0, JSON or YAML).
@@ -70,30 +67,30 @@ Node, npx and the Postman MCP server are **not** needed any more.
 6. Creates or updates one environment per config environment: `<collectionName> - <env>`.
 7. Verifies one request per endpoint and the in-sync state, then prints a summary with the collection URL.
 
-Between steps 3 and 4, for new or changed endpoints (and `--retest`), on a local environment only: get a token
-(`PSYNC_USER_TOKEN`, `auth.user` in the config, or a hidden prompt), build script cases (one invalid value each, no
-token, bad token), let Claude read the code and plan success, business-rule, 404 and 403 cases with setup and cleanup, check the plan,
-run it with curl, redact, let Claude review, and add the good answers as paired examples to the spec copy. They are
-uploaded and synced in the same single upload. Exit 8 = synced, but the tests found possible bugs; exit 9 = synced,
-but some tests could not run (a token rejected during the run, the service stopped, a missing token or header value):
-the message says what was not run and gives the exact `--retest` command. Headers the code requires (for example
-`X-Internal-Secret` checked in a filter) are found from the code, sent as `{{internalSecret}}` in Postman and filled
-from `PSYNC_HEADER_X_INTERNAL_SECRET` in the tests. Every failure or skip prints what happened, Why, Done, Not run and
-Fix; the last line is always `Result: exit <code> - <summary>`. Details: GUIDE.md
-section 10.
+## Tests (Part 2)
+
+For new or changed endpoints (and `--retest` / `--retest-all`), on a local environment only, between steps 3 and 4:
+
+- **Tokens:** `PSYNC_USER_TOKEN` / `PSYNC_ADMIN_TOKEN`, else `auth.user` / `auth.admin` in the config (login,
+  command, client credentials), else a hidden prompt. Only in memory; curl reads them from a file descriptor.
+- **Plan:** the script builds rule cases (one invalid value each, no token, bad token); Claude reads the code
+  (read-only, through a guard hook) and plans success, business-rule, 404 and 403 cases with setup and cleanup.
+  The script checks the plan, runs it with curl, redacts secrets, and Claude reviews the answers.
+- **Examples:** good answers are saved as paired examples in Postman's copy of the spec, in the same single upload,
+  so they survive later syncs. JSON, form and multipart bodies; binary answers are saved as a note.
+- **Safety:** HTTP only to localhost; changes only on data the run created; endpoints that call outside services
+  (mail, SMS, push, payment, …) don't run their success cases unless `--allow-side-effects`.
+- **Results:** exit 8 = possible bugs (saved, reported until the endpoint changes or is re-tested); exit 9 = some
+  tests could not run (rejected token, service stopped, missing token, header value or ID). Every failure or skip
+  says what happened, why, and the exact command to fix it; the last line is always `Result: exit <code> - …`.
 
 ```bash
-export PSYNC_USER_EMAIL=... PSYNC_USER_PASSWORD=...     # with "auth": {"user": {"type": "login", ...}} in the config
-/path/to/postman-sync.sh -e local                       # sync, then test what changed
-/path/to/postman-sync.sh -e local --plan-only           # only show Claude's test plan: nothing sent or written
+/path/to/postman-sync.sh -e local                   # sync, then test what changed
+/path/to/postman-sync.sh -e local --plan-only       # only show Claude's test plan: nothing sent or written
+/path/to/postman-sync.sh -e local --retest "POST /api/products"   # test this endpoint again
 ```
 
-Verdicts are saved in Postman's copy of the spec: a possible bug stays reported (exit 8) on later runs until the
-endpoint changes or you `--retest` it: after fixing a bug in the code without a spec change, run
-`--retest "<METHOD /path>"` to clear it. Endpoints that call outside services (mail, SMS, push, payment, external HTTP,
-queues; found in the code) don't get their success cases run unless you add `--allow-side-effects`. JSON,
-`x-www-form-urlencoded` and `multipart/form-data` bodies are tested (file fields get a small generated file);
-binary answers (PDF, CSV, images, octet-stream) are saved as a short note, answers over 50 KB are marked truncated.
+Details: GUIDE.md section 10.
 
 ## Test profile (optional)
 
@@ -155,8 +152,7 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
   keystores and `application-*`/`bootstrap-*` profile configs are blocked; a secret kept in another tracked file
   would still be readable, so keep secrets out of tracked files.
 - **Possible bugs are Claude's judgement**, except auth surprises (access the code does not grant), which are always
-  possible bugs. Exit 8 says "look at these";
-  it does not fail the sync.
+  possible bugs. Exit 8 says "look at these"; it does not fail the sync.
 - **Request bodies:** JSON, `x-www-form-urlencoded` and `multipart/form-data` (file fields get a generated test file:
   text, PNG or PDF by the field's content type). Other body types are not tested. Binary answers are saved as a note
   (status, content type, size), not as the file; answers over 50 KB are kept truncated and marked.
@@ -178,13 +174,11 @@ Most of these come from Postman's Spec Hub. See GUIDE.md for details and workaro
 - **Required headers are found by reading the code;** a header checked somewhere Claude does not look (for example in
   a gateway in front of the service) is not known. A header stays in the requests while the file where it was found
   still mentions it.
-- **Example names in Postman show the status text** ("Bad Request", the response description): the example key,
-  `summary`, `description` and `x-postman-name` in the spec are ignored, and a rename through the Postman API is
-  undone by the next sync. Claude's example name is kept as the example summary in the spec.
 - **Examples added in the collection itself are reset** by "Sync example values"; add lasting examples in the spec
   (your code or the Spec Hub copy).
 - **A hand-made example added in the Spec Hub copy** of an endpoint that has not changed since postman-sync 3.1 makes
   that endpoint look changed once (it is then re-tested, and the example is kept).
 - **Saved responses are named by status in the collection** ("Bad Request"): Postman names them from the response
-  description, one per status. Claude's names ("400 - name too long") are the example summaries in the spec. Each
-  saved response is paired with its own request body and parameters.
+  description, one per status; the example key, `summary`, `description` and `x-postman-name` are ignored, and a
+  rename in the collection makes it out-of-sync and is undone by the next sync. Claude's names ("400 - name too
+  long") are the example summaries in the spec. Each saved response is paired with its own request body.

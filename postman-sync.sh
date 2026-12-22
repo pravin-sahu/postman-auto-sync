@@ -13,7 +13,7 @@
 #
 set -euo pipefail
 
-VERSION="3.1.0"
+VERSION="3.2.0"
 SELF=${BASH_SOURCE[0]}   # this script, as it was called (for the commands in messages)
 
 # ---------------------------------------------------------------------------
@@ -2129,7 +2129,7 @@ def req_vars($login): walk(if type == "object" then with_entries(
 '
 
 test_settings() {
-    TESTS_ENABLED=$(jq -r 'if (.tests.enabled // true) == false then "false" else "true" end' "$CONFIG_FILE")
+    TESTS_ENABLED=$(jq -r 'if .tests.enabled == false then "false" else "true" end' "$CONFIG_FILE")      # (false // x is x in jq)
     TEST_MAX_CASES=$(jq -r '.tests.maxCasesPerEndpoint // 12' "$CONFIG_FILE")
     TEST_TIMEOUT=$(jq -r '.tests.timeoutSeconds // 15' "$CONFIG_FILE")
     TEST_SENSITIVE=$(jq -c '.tests.sensitiveFields // ["password","accessToken","refreshToken","token","secret"]' "$CONFIG_FILE")
